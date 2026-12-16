@@ -4,11 +4,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{Engine, InstanceId, State, reflection::{ClassId, NameId}, value::Value, world::{self, frame, joints}};
 use super::super::{collide::Pose, rows::{self, BodyChange, BodyChangeKind, BodyId, Connection, Row, Source, Step}};
 use super::{Inputs, Keys, Pair, Rows, Warm, ball_socket::BallSocket, cylindrical::Cylindrical, hinge::Hinge,
-    prismatic::Prismatic, universal::Universal};
+    distance::Distance, prismatic::Prismatic, rope::Rope, universal::Universal};
 
-/// The classes r-engine reads but does not simulate ([`Registry::report_unsimulated`]).
+/// Pair constraints without a common pivot.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum DistanceKind { Spring, Rod, Rope, Torsion, Plane }
+pub(super) enum DistanceKind { Spring, Rod, Torsion, Plane }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -17,6 +17,7 @@ pub(super) enum Kind {
     Slider,
     Cylinder,
     Universal,
+    Rope,
     Distance(DistanceKind),
     /// An AnimationConstraint, registered apart from `CLASSES`: a kinematic one is a rigid joint of world/joints.rs, any other is
     /// not simulated ([`Registry::report_unsimulated`]). It keeps world/joints.rs's Active.
@@ -35,7 +36,7 @@ pub(super) enum Kind {
 
 pub(super) const CLASSES: &[(&str, Kind)] = &[("HingeConstraint", Kind::Hinge), ("BallSocketConstraint", Kind::Socket),
     ("PrismaticConstraint", Kind::Slider), ("CylindricalConstraint", Kind::Cylinder), ("UniversalConstraint", Kind::Universal),
-    ("RodConstraint", Kind::Distance(DistanceKind::Rod)), ("RopeConstraint", Kind::Distance(DistanceKind::Rope)),
+    ("RodConstraint", Kind::Distance(DistanceKind::Rod)), ("RopeConstraint", Kind::Rope),
     ("SpringConstraint", Kind::Distance(DistanceKind::Spring)), ("TorsionSpringConstraint", Kind::Distance(DistanceKind::Torsion)),
     ("PlaneConstraint", Kind::Distance(DistanceKind::Plane))];
 
@@ -46,6 +47,8 @@ enum Settings {
     Slider(Prismatic),
     Cylinder(Cylindrical),
     Universal(Universal),
+    Rope(Rope),
+    Distance(Distance),
 }
 
 impl Kind {
@@ -57,7 +60,9 @@ impl Kind {
             Self::Slider => Settings::Slider(Prismatic::read(input)),
             Self::Cylinder => Settings::Cylinder(Cylindrical::read(input)),
             Self::Universal => Settings::Universal(Universal::read(input)),
-            Self::Distance(_) | Self::Animation => return None,
+            Self::Rope => Settings::Rope(Rope::read(input)),
+            Self::Distance(kind) => Settings::Distance(Distance::read(input, kind)),
+            Self::Animation => return None,
             Self::Rotate => Settings::Hinge(Hinge::free()),
             Self::DrivenRotate => Settings::Hinge(Hinge::held()),
         })
@@ -173,7 +178,7 @@ impl Joint {
         for end in self.ends { rows::wake(state, end.part); }
     }
 
-    fn emit(&mut self, step: &Step<'_>, output: &mut Vec<Row>, base: usize) {
+    fn emit(&mut self, step: &Step<'_>, output: &mut Vec<Row>, base: usize, lengths: &mut Vec<(InstanceId, f32)>, driven: &mut Vec<BodyId>) {
         self.warm.begin(output.len() - base);
         let [Some(a), Some(b)] = self.bodies else { return };
         let Some(pair) = Pair::new(step, [a, b], self.ends.map(|end| end.part), self.ends.map(|end| end.local)) else { return };
@@ -185,6 +190,20 @@ impl Joint {
             Settings::Slider(j) => j.emit(&pair, &mut rows),
             Settings::Cylinder(j) => j.emit(&pair, &mut rows),
             Settings::Universal(j) => j.emit(&pair, &mut rows),
+            Settings::Distance(j) => {
+                // Studio 0.751.0.7511587, gravity zero: a rod closing from 100 studs to 5 still moved
+                // at 1 s (28.072 studs) and reached 5 by 1.5 s despite zero linear speed.
+                if j.moving(&pair) { driven.extend([a, b]); }
+                j.emit(&pair, step, &mut rows);
+            }
+            Settings::Rope(ref mut j) => {
+                let previous = j.length;
+                j.emit(&pair, &mut rows);
+                if previous != j.length {
+                    lengths.push((self.id, j.length));
+                    driven.extend([a, b]);
+                }
+            }
         }
         let emitted = &mut rows.output[base + rows.warm.start..];
         pair.apply_fixed_motion(emitted);
@@ -208,6 +227,7 @@ struct Registry {
     changed_users: Vec<InstanceId>,
     running: Vec<usize>,
     emitted: Vec<usize>,
+    lengths: Vec<(InstanceId, f32)>,
     /// The constraints this run has listed as unemulated (`Registry::report_unsimulated`), each listed once.
     unsimulated: FxHashSet<InstanceId>,
     /// The script Destroy call whose root's detach made the last pass over every constraint ([`Registry::update_all`]), with the
@@ -328,7 +348,7 @@ impl Registry {
         self.bind(step);
     }
 
-    /// r-engine does not simulate a spring, rod, rope, torsion spring, plane or non-kinematic AnimationConstraint. One that would
+    /// r-engine does not simulate a non-kinematic AnimationConstraint. One that would
     /// act (Enabled, both attachments on two parts of the Workspace's world, not a WorldModel's) holds nothing, so the run's
     /// `unemulated` report lists it, once for each constraint (r-engine public issue 102: a lone SpringConstraint let its part
     /// fall with no word of it). Kill switch `R_ENGINE_LEGACY_UNSIMULATED_REPORT=0`.
@@ -383,7 +403,7 @@ impl Registry {
     }
 
     fn update(&mut self, state: &mut State, engine: &Engine, id: InstanceId, kind: Kind) {
-        if matches!(kind, Kind::Distance(_) | Kind::Animation) {
+        if kind == Kind::Animation {
             self.remove(state, id);
             self.report_unsimulated(state, engine, id, kind);
             return;
@@ -513,18 +533,22 @@ impl Registry {
     }
 }
 
-struct Articulations(Rc<RefCell<Registry>>);
+struct Articulations {
+    registry: Rc<RefCell<Registry>>,
+    engine: std::rc::Weak<Engine>,
+    driven: Vec<BodyId>,
+}
 
 impl Source for Articulations {
     fn active(&self) -> bool {
-        let registry = self.0.borrow();
+        let registry = self.registry.borrow();
         !registry.running.is_empty() || !registry.binding.is_empty()
     }
 
-    fn bodies_changed(&mut self, step: &Step<'_>, changes: &[BodyChange]) { self.0.borrow_mut().bodies_changed(step, changes); }
+    fn bodies_changed(&mut self, step: &Step<'_>, changes: &[BodyChange]) { self.registry.borrow_mut().bodies_changed(step, changes); }
 
     fn endpoints_changed(&mut self, step: &Step<'_>, parts: &[InstanceId]) {
-        let mut registry = self.0.borrow_mut();
+        let mut registry = self.registry.borrow_mut();
         let mut affected = std::mem::take(&mut registry.changed_users);
         for part in parts {
             if let Some(users) = registry.part_users.get(part) { affected.extend_from_slice(users); }
@@ -535,25 +559,43 @@ impl Source for Articulations {
     }
 
     fn connections(&mut self, step: &Step<'_>, out: &mut Vec<Connection>) {
-        self.0.borrow_mut().connections(step, out);
+        self.driven.clear();
+        self.registry.borrow_mut().connections(step, out);
     }
+
+    fn driven_bodies(&self) -> &[BodyId] { &self.driven }
 
     fn emit(&mut self, step: &Step<'_>, rows: &mut Vec<Row>) {
         let base = rows.len();
-        let mut registry = self.0.borrow_mut();
+        let mut registry = self.registry.borrow_mut();
         registry.bind(step);
-        let Registry { running, joints, emitted, .. } = &mut *registry;
+        let Registry { running, joints, emitted, lengths, .. } = &mut *registry;
         emitted.clear();
         for &slot in running.iter() {
             let joint = &mut joints[slot];
-            joint.emit(step, rows, base);
+            joint.emit(step, rows, base, lengths, &mut self.driven);
             if joint.warm.count > 0 { emitted.push(slot); }
+        }
+    }
+
+    fn end_frame(&mut self, state: &mut State) {
+        // The winch's output is an ordinary property. The frame has borrowed the physics scene
+        // out of State here, so the published lengths notify listeners without editing the solve.
+        let mut registry = self.registry.borrow_mut();
+        if registry.lengths.is_empty() { return; }
+        let Some(engine) = self.engine.upgrade() else { return };
+        let name = registry.keys.length;
+        let hooks = engine.hooks.borrow();
+        for (id, length) in registry.lengths.drain(..) {
+            if state.dom.get(id).is_some() {
+                crate::instance::raw_set(state, &engine.reflection, &hooks, id, name, Value::Number(f64::from(length)));
+            }
         }
     }
 
     fn solved(&mut self, rows: &[Row]) {
         if rows.is_empty() { return; }
-        let mut registry = self.0.borrow_mut();
+        let mut registry = self.registry.borrow_mut();
         let Registry { joints, emitted, .. } = &mut *registry;
         for slot in emitted.drain(..) {
             let joint = &mut joints[slot];
@@ -584,7 +626,7 @@ pub(super) fn install(engine: &Rc<Engine>, keys: Rc<Keys>) {
     let properties = keys.properties();
     let registry = Rc::new(RefCell::new(Registry { keys, kinds, classes, joints: Vec::new(), index: FxHashMap::default(),
         pending: Vec::new(), part_users: FxHashMap::default(), body_users: Vec::new(), awake: Vec::new(), binding: Vec::new(),
-        changed_users: Vec::new(), running: Vec::new(), emitted: Vec::new(),
+        changed_users: Vec::new(), running: Vec::new(), emitted: Vec::new(), lengths: Vec::new(),
         unsimulated: FxHashSet::default(), fresh: None }));
     registry.borrow_mut().update_all(&mut state, engine);
     drop(state);
@@ -596,16 +638,13 @@ pub(super) fn install(engine: &Rc<Engine>, keys: Rc<Keys>) {
             let registry = registry.clone();
             behaviors.add_getter(class, active, crate::services::getter(move |_, engine, id| {
                 let mut state = engine.state.borrow_mut();
-                if matches!(kind, Kind::Distance(_)) {
-                    return Ok(mlua::Value::Boolean(state.dom.boolean(id, active).unwrap_or_default()));
-                }
                 let mut registry = registry.borrow_mut();
                 let active = registry.index.get(&id).copied().is_some_and(|i| registry.joints[i].check_active(&mut state, engine));
                 Ok(mlua::Value::Boolean(active))
             }));
         }
     }
-    rows::register(engine, Articulations(registry.clone()));
+    rows::register(engine, Articulations { registry: registry.clone(), engine: Rc::downgrade(engine), driven: Vec::new() });
     let mut hooks = engine.hooks.borrow_mut();
     let weak = Rc::downgrade(engine);
     let edits = registry.clone();

@@ -28,13 +28,14 @@
 //!   (lua/rigs.luau BodyFactor: its kind's measured Normal and Slender from the Humanoid's BodyTypeScale and BodyProportionScale,
 //!   clamped to 0..1) and axes its scales (HeadScale on each axis for the Head, else BodyWidthScale, BodyHeightScale,
 //!   BodyDepthScale); a part of no kind, and the HeadWeld, factor 1 and the body's axes. A scale value the Humanoid lacks reads as
-//!   none (BodyTypeScale and BodyProportionScale 0, the others 1). A later scale write does not size it again.
+//!   none (BodyTypeScale and BodyProportionScale 0, the others 1). A client's loose accessory is joined on a BodyHeightScale
+//!   change. The probe's already joined hat keeps its size and attachment offsets on that change.
 //! - **Leaving.** An accessory that leaves a model holding a Humanoid loses those joints, either side; one that goes out of the
 //!   Workspace (to nil) turns CanCollide on again, one dropped in the Workspace keeps it off.
 //!
 //! Not emulated: the TouchInterest a server gives an accessory's Handle in the Workspace (a dropped hat is picked up by touch) and
 //! the joint a server makes and replaces as the accessory comes in (DescendantAdded hears two AccessoryWelds and a TouchInterest
-//! there; one AccessoryWeld stays), and a client's joining of its own accessories at a scale write.
+//! there; one AccessoryWeld stays).
 //!
 //! The engine's own step: the call that moved the accessory pays for the move; what is made here is not priced.
 
@@ -43,6 +44,11 @@ use std::rc::Rc;
 use rbx_dom_weak::types::{self as dom, Variant};
 
 use crate::{ClassId, Hooks, InstanceId, NameId, Reflection, State, instance as core, reflection::EnumItemId, scheduler::Muted, value::Value};
+
+mod descriptions;
+pub(crate) use descriptions::install_description_colours;
+#[cfg(test)]
+mod tests;
 
 /// Interned ids the joins read and write
 #[derive(Clone, Copy)]
@@ -73,6 +79,7 @@ pub(crate) struct Names {
     can_collide: NameId,
     attachment_point: NameId,
     rig_type: NameId,
+    auto_scale: Option<NameId>,
     r15: Option<EnumItemId>,
 }
 
@@ -80,6 +87,7 @@ pub(crate) struct Names {
 #[derive(Default)]
 pub(crate) struct Accessories {
     names: Option<Names>,
+    body_part_description: Option<ClassId>,
     server: bool,
 }
 
@@ -121,6 +129,7 @@ pub(crate) fn install(state: &mut State, reflection: &Reflection, server: bool) 
         state.dom.count_of_class(kind);
     }
     state.collection.accessories = Accessories {
+        body_part_description: class("BodyPartDescription"),
         names: Some(Names {
             accoutrement,
             accessory: class("Accessory"),
@@ -146,6 +155,7 @@ pub(crate) fn install(state: &mut State, reflection: &Reflection, server: bool) 
             can_collide,
             attachment_point,
             rig_type,
+            auto_scale: name("AutomaticScalingEnabled"),
             r15: reflection.enum_item("HumanoidRigType", "R15"),
         }),
         server,
@@ -163,6 +173,10 @@ enum Path {
 /// ancestors, nearest first, each parent included
 #[inline]
 pub(crate) fn moved(state: &mut State, reflection: &Reflection, hooks: &Hooks, id: InstanceId, parents: [Option<InstanceId>; 2], chains: [&[InstanceId]; 2]) {
+    if Some(state.dom.at(id).class) == state.collection.accessories.body_part_description {
+        descriptions::moved(state, reflection, hooks, id, parents);
+        return;
+    }
     let Some(names) = state.collection.accessories.names else { return };
     // (no accessory anywhere: one class count each)
     if names.kinds.iter().flatten().all(|&kind| state.dom.tracked_count(kind) == 0) {
@@ -259,9 +273,8 @@ fn vector_of(state: &State, id: InstanceId, name: NameId) -> Option<dom::Vector3
 }
 
 /// The joints `handle` has with the character `holder` ([`join`]'s): its children `AccessoryWeld` (a JointInstance) and
-/// `AccessoryRigidConstraint` (a RigidConstraint), and the holder's Head's `HeadWeld` holding it. Destroys them; returns whether
-/// there were any.
-fn unjoin(state: &mut State, reflection: &Reflection, hooks: &Hooks, names: &Names, handle: InstanceId, holder: InstanceId) -> bool {
+/// `AccessoryRigidConstraint` (a RigidConstraint), and the holder's Head's `HeadWeld` holding it.
+fn existing(state: &State, reflection: &Reflection, names: &Names, handle: InstanceId, holder: InstanceId) -> Vec<InstanceId> {
     let mut gone: Vec<InstanceId> = state
         .dom
         .at(handle)
@@ -280,11 +293,41 @@ fn unjoin(state: &mut State, reflection: &Reflection, hooks: &Hooks, names: &Nam
                 && state.dom.raw_get(child, names.part1).and_then(Value::as_instance) == Some(handle)
         }));
     }
+    gone
+}
+
+fn unjoin(state: &mut State, reflection: &Reflection, hooks: &Hooks, names: &Names, handle: InstanceId, holder: InstanceId) -> bool {
+    let gone = existing(state, reflection, names, handle, holder);
     let any = !gone.is_empty();
     for joint in gone {
         super::players::destroy_tree(state, reflection, hooks, joint);
     }
     any
+}
+
+/// Studio 0.747.0.7471481, client, humanoid_accessory_welds (2026-12-13): a cap added to a placed R15 rig is loose at
+/// first, then has OriginalSize and an AccessoryRigidConstraint after changing BodyHeightScale. Keep existing joints and
+/// their offsets intact, including the ones a loopback client received from its server.
+pub(crate) fn height_changed(state: &mut State, reflection: &Reflection, hooks: &Hooks, humanoid: InstanceId) {
+    let Some(names) = state.collection.accessories.names else { return };
+    if state.collection.tools.receiving() || names.kinds.iter().flatten().all(|&kind| state.dom.tracked_count(kind) == 0) { return; }
+    let Some(holder) = state.dom.get(humanoid).and_then(|object| object.parent) else { return };
+    if !is_a(state, reflection, holder, names.model)
+        || !names.r15.is_some_and(|kind| state.dom.raw_get(humanoid, names.rig_type).and_then(Value::as_enum) == Some(kind))
+        || !names.auto_scale.is_some_and(|enabled| state.dom.boolean(humanoid, enabled) == Some(true))
+        || !scale_value(state, &names, humanoid, b"BodyHeightScale", f64::NAN).is_finite()
+        || !state.dom.find_child(holder, b"HumanoidRootPart").is_some_and(|root| is_a(state, reflection, root, names.base_part))
+    {
+        return;
+    }
+    let loose: Vec<_> = state.dom.at(holder).children.iter().copied().filter(|&item| {
+        is_a(state, reflection, item, names.accoutrement)
+            && handle_of(state, reflection, &names, item).is_some_and(|handle| existing(state, reflection, &names, handle, holder).is_empty())
+    }).collect();
+    let _muted = Muted::raise(&state.sched.muted);
+    for item in loose {
+        join(state, reflection, hooks, &names, item, (holder, humanoid), Path::WithCharacter);
+    }
 }
 
 /// The character's attachment that meets one of the Handle's: (the Handle's attachment, the character's, its part)

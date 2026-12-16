@@ -18,7 +18,7 @@ pub(super) struct StopNames {
     enabled: NameId,
     lower: NameId,
     pub upper: NameId,
-    bounce: NameId,
+    pub bounce: NameId,
 }
 
 pub(super) struct Keys {
@@ -40,6 +40,21 @@ pub(super) struct Keys {
     pub inclination: NameId,
     pub friction: NameId,
     pub max_angle: NameId,
+    pub length: NameId,
+    pub winch_enabled: NameId,
+    pub winch_target: NameId,
+    pub winch_speed: NameId,
+    pub winch_force: NameId,
+    pub winch_response: NameId,
+    pub stiffness: NameId,
+    pub damping: NameId,
+    pub max_force: NameId,
+    pub max_torque: NameId,
+    pub limits_enabled: NameId,
+    pub free_length: NameId,
+    pub min_length: NameId,
+    pub max_length: NameId,
+    pub rod_angles: [NameId; 2],
     /// A Rotate's Part0, Part1, C0 and C1 (articulated.rs `Kind::Rotate`)
     pub rotate: [NameId; 4],
     motor: EnumItemId,
@@ -63,6 +78,11 @@ impl Keys {
             cylinder_stops: StopNames { enabled: n("AngularLimitsEnabled"), bounce: n("AngularRestitution"), ..hinge_stops },
             twist_stops: StopNames { enabled: n("TwistLimitsEnabled"), lower: n("TwistLowerAngle"), upper: n("TwistUpperAngle"), ..hinge_stops },
             inclination: n("InclinationAngle"), friction: n("MaxFrictionTorque"), max_angle: n("MaxAngle"),
+            length: n("Length"), winch_enabled: n("WinchEnabled"),
+            winch_speed: n("WinchSpeed"), winch_force: n("WinchForce"), winch_target: n("WinchTarget"), winch_response: n("WinchResponsiveness"),
+            stiffness: n("Stiffness"), damping: n("Damping"), max_force: n("MaxForce"), max_torque: n("MaxTorque"),
+            limits_enabled: n("LimitsEnabled"), free_length: n("FreeLength"), min_length: n("MinLength"), max_length: n("MaxLength"),
+            rod_angles: [n("LimitAngle0"), n("LimitAngle1")],
             kinematic: n("IsKinematic"),
             rotate: [n("Part0"), n("Part1"), n("C0"), n("C1")],
             motor: r.enum_item("ActuatorType", "Motor").expect("ActuatorType.Motor"),
@@ -72,6 +92,9 @@ impl Keys {
     pub fn properties(&self) -> Vec<NameId> {
         let mut names = vec![self.enabled, self.anchored, self.cframe, self.transform, self.kinematic, self.inclination, self.friction, self.max_angle];
         names.extend(self.ends);
+        names.extend([self.length, self.winch_enabled, self.winch_speed, self.winch_force, self.winch_target, self.winch_response,
+            self.stiffness, self.damping, self.max_force, self.max_torque, self.limits_enabled, self.free_length, self.min_length, self.max_length]);
+        names.extend(self.rod_angles);
         names.extend(self.part_motion);
         for d in [self.hinge, self.slide, self.cylinder] {
             names.extend([d.kind, d.velocity, d.acceleration, d.motor_effort, d.goal, d.speed, d.response, d.servo_effort]);

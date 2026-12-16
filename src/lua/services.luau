@@ -3435,6 +3435,16 @@ end)
 Method("TestService", "Error", function(_, Message, Source, Line)
 	TestServiceLine("error", Message, Source, Line)
 end)
+-- Studio 0.750.0.7502041: the service's Fail and Require(false) return normally, even
+-- inside a registered test. They report to Output, separately from a TestCase's checks.
+Method("TestService", "Fail", function(_, Message, Source, Line)
+	TestServiceLine("error", Message, Source, Line)
+end)
+Method("TestService", "Require", function(_, Condition, Message, Source, Line)
+	if not TestServiceHolds(Condition) then
+		TestServiceLine("error", Message, Source, Line)
+	end
+end)
 Method("TestService", "Warn", function(_, Condition, Message, Source, Line)
 	if not TestServiceHolds(Condition) then
 		TestServiceLine("warn", Message, Source, Line)
@@ -3596,4 +3606,4 @@ do
 	end)
 end
 
-return true
+-- receipts.luau and test_service.luau follow in this chunk (lua/stubs.rs).

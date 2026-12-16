@@ -7,7 +7,7 @@ const FREE: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
 // studs/s under 3.27 studs/s of gravity per step. The centered prismatic
 // pusher retained -0.00003266 to -0.00003290. The blocked universal X spin
 // in joint-axes fell by a factor of about 1e-5 on each subsequent step.
-const JOINT_COMPLIANCE: f32 = 1.0e-5;
+pub(super) const JOINT_COMPLIANCE: f32 = 1.0e-5;
 
 #[derive(Default)]
 pub(super) struct Warm {
@@ -124,6 +124,11 @@ impl Pair {
         // Evaluating both point velocities at p1 supplies that angular Jacobian.
         let p = self.frames[1].pos;
         Row::point(self.bodies, self.centres.map(|c| p - c), axis, 0.0, FREE)
+    }
+
+    pub fn distance_row(&self, axis: Vec3) -> Row {
+        let offsets = [self.frames[0].pos - self.centres[0], self.frames[1].pos - self.centres[1]];
+        Row::point(self.bodies, offsets, axis, 0.0, FREE)
     }
 
     pub fn pin(&self, rows: &mut Rows<'_>) {

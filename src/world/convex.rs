@@ -19,10 +19,11 @@
 //! - A sphere meets the shape grown by its radius with rounded edges and corners, in doubles (as query.rs sweep_sphere_box does for
 //!   a box). A client's own contacts carry iteration errors of up to 2e-5 studs in the distance and 3e-4 in an edge's normal.
 //! - A box meets it by separating axes (both shapes' face normals and their edges' cross products): the distance and normal are
-//!   exact; the position is worked out from the two shapes' touching features ([`contact`]). A client's position along a contact
-//!   edge or face varies with its iterations (a cube on a slope: 5 of 8 positions match).
+//!   exact. The position is a witness on the two shapes' touching features ([`contact`]). A client's choice along an edge
+//!   can still differ when several vertices have the same projection.
 
 use glam::{Affine3A, DVec3, Mat3, Vec3};
+use super::box_cast;
 
 /// Which of the two shapes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +363,27 @@ impl Polytope {
         &self.vertices[..self.vertex_count as usize]
     }
 
+    /// Furthest corner in the given direction. Ties on a wedge follow the front edge, the crest, then the back bottom
+    /// edge. A corner wedge takes its base in winding order from below the apex, then the apex. These orders follow the
+    /// positions in query_wedges.luau (Studio 0.747, client and server). Compare relative to the centre so translation cancels.
+    fn support(&self, direction: DVec3) -> DVec3 {
+        let order: &[usize] = match self.vertex_count {
+            6 => &[0, 1, 5, 4, 2, 3],
+            5 => &[1, 2, 3, 0, 4],
+            _ => return box_cast::CastBox { centre: self.center, axes: self.axes, half: self.half }.support(direction),
+        };
+        let mut best = f64::NEG_INFINITY;
+        let mut point = self.vertices[0];
+        for &i in order {
+            let projection = (self.vertices[i] - self.center).dot(direction);
+            if projection > best {
+                best = projection;
+                point = self.vertices[i];
+            }
+        }
+        point
+    }
+
     /// Its extent along `axis`: the least and most of its corners' projections
     pub fn interval(&self, axis: DVec3) -> (f64, f64) {
         self.vertices().iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
@@ -457,17 +479,19 @@ pub fn sweep(a: &Polytope, direction: Vec3, b: &Polytope) -> Option<(f64, DVec3)
     (enter > 0.0 && enter < 1.0).then_some((enter, normal))
 }
 
-/// Where `a` (at its contact) touches `b` across `normal` (from `b` to `a`): the part of `b`'s touching feature (its corners
-/// furthest along the normal) that `a`'s (its corners furthest against it) covers, a point of it chosen by the ratio of the
-/// centres: along each of `b`'s box axes lying in the contact plane, the point dividing the two centres as the
-/// shapes' half extents do, kept within the touching part; a corner where either feature is one.
-pub fn contact(a: &Polytope, normal: DVec3, b: &Polytope) -> Vec3 {
+/// At the impact found by sweep, project the cast's witness onto the common part of the touching features.
+/// A corner gives the position directly. If the simplex degenerates, fall back to the centres' ratio in the contact plane.
+pub fn contact(start: &Polytope, motion: DVec3, time: f64, normal: DVec3, b: &Polytope) -> Vec3 {
+    let a = start.moved(motion * time);
     let feature = |shape: &Polytope, sign: f64| -> ([DVec3; 8], usize) {
-        let best = shape.vertices().iter().map(|v| sign * v.dot(normal)).fold(f64::NEG_INFINITY, f64::max);
+        // A tolerance based on world position would include both the crest and bottom of a thin, translated ramp.
+        let project = |v: &DVec3| sign * (*v - shape.center).dot(normal);
+        let best = shape.vertices().iter().map(project).fold(f64::NEG_INFINITY, f64::max);
+        let tolerance = 1e-6 * (1.0 + shape.half.max_element());
         let mut out = [DVec3::ZERO; 8];
         let mut count = 0;
         for v in shape.vertices() {
-            if sign * v.dot(normal) >= best - 1e-6 * (1.0 + best.abs()) {
+            if project(v) >= best - tolerance {
                 out[count] = *v;
                 count += 1;
             }
@@ -475,7 +499,7 @@ pub fn contact(a: &Polytope, normal: DVec3, b: &Polytope) -> Vec3 {
         (out, count)
     };
     let (theirs, their_count) = feature(b, 1.0);
-    let (mine, my_count) = feature(a, -1.0);
+    let (mine, my_count) = feature(&a, -1.0);
     let plane = theirs[0].dot(normal);
     if their_count == 1 {
         return theirs[0].as_vec3();
@@ -493,6 +517,16 @@ pub fn contact(a: &Polytope, normal: DVec3, b: &Polytope) -> Vec3 {
     let lift = |q: glam::DVec2| u * q.x + v * q.y + normal * plane;
     if common.is_empty() {
         return lift(centroid_2d(&theirs)).as_vec3();
+    }
+    if common.len() == 1 {
+        return lift(common[0]).as_vec3();
+    }
+    // Infer the first direction from the measured cube on the corner wedge's left slope: Z 296.756 from above,
+    // 298.667 from the side. Use the same squared gap as point_cast. The box cast's looser cutoff stops short here.
+    if let Some(at) = box_cast::cast_witness(|d| start.support(d), motion, |d| b.support(d), motion, f64::from(f32::EPSILON))
+        && at.is_finite()
+    {
+        return lift(nearest_in_2d(&common, flat(at))).as_vec3();
     }
     // a point of the common part: its centroid, then along each of b's box axes in the plane the dividing point
     let mut point = centroid_2d(&common);
@@ -594,7 +628,7 @@ fn clip_2d(subject: &[glam::DVec2], clip: &[glam::DVec2]) -> Vec<glam::DVec2> {
                         let e = next - cur;
                         let denominator = (q - p).perp_dot(e);
                         if denominator.abs() > 1e-12 {
-                            let t = (q - p).perp_dot(p - cur) / -denominator;
+                            let t = (q - p).perp_dot(p - cur) / denominator;
                             out.push(cur + e * t.clamp(0.0, 1.0));
                         }
                     }
@@ -730,5 +764,54 @@ mod tests {
         let (t, n) = hull.sweep_sphere(Vec3::new(-8.0, 0.0, -1.2), Vec3::new(20.0, 0.0, 0.0), 1.0).unwrap();
         assert!((20.0 * t - 5.30601).abs() < 2e-5, "{}", 20.0 * t);
         assert!((n - Vec3::new(-0.69399, 0.57599, -0.43199)).length() < 1e-4, "{n}");
+    }
+
+    #[test]
+    fn cast_positions_on_wedges_follow_the_contact_witness() {
+        // tools/parity/probes/query_wedges.luau, Studio 0.747.0.7471481, client and server. All positions are in studs
+        // to three decimals. The distance is how far the shape travelled, not the distance to the chosen point.
+        let check = |moving: Polytope, path: Vec3, target: &Polytope, expected: Vec3, distance: f64| {
+            let (time, normal) = sweep(&moving, path, target).unwrap();
+            let position = contact(&moving, path.as_dvec3(), time, normal, target);
+            assert!((position - expected).abs().max_element() < 0.0005, "{position} for {expected}");
+            assert!((path.as_dvec3().length() * time - distance).abs() < 0.0005);
+        };
+        let cube = |from| Polytope::of_box(&Affine3A::from_translation(from), Vec3::splat(0.5));
+        let small = |from| Polytope::of_hull(&Affine3A::from_translation(from), &Hull::new(Kind::Wedge, Vec3::new(0.5, 1.0, 1.0)));
+        let ramp = |kind, x| Polytope::of_hull(&Affine3A::from_translation(Vec3::new(x, 100.0, 300.0)), &Hull::new(kind, Vec3::new(2.0, 3.0, 4.0)));
+        let wedge = ramp(Kind::Wedge, 300.0);
+        let corner = ramp(Kind::CornerWedge, 320.0);
+        let down = Vec3::NEG_Y * 20.0;
+        check(cube(Vec3::new(300.1, 109.0, 297.0)), down, &wedge, Vec3::new(300.230, 98.125, 297.5), 10.375);
+        check(cube(Vec3::new(320.1, 109.0, 297.0)), down, &corner, Vec3::new(320.6, 100.9, 296.756), 7.600);
+        check(cube(Vec3::new(312.0, 101.5, 298.8)), Vec3::X * 20.0, &corner, Vec3::new(320.667, 101.0, 298.667), 8.167);
+        check(small(Vec3::new(300.1, 109.0, 303.0)), down, &wedge, Vec3::new(300.080, 103.0, 304.0), 5.000);
+        check(small(Vec3::new(320.1, 100.0, 290.0)), Vec3::Z * 20.0, &corner, Vec3::new(320.480, 100.0, 296.0), 5.000);
+        let truss = Polytope::of_box(&Affine3A::from_translation(Vec3::new(340.0, 100.0, 300.0)), Vec3::new(1.0, 1.0, 4.0));
+        check(small(Vec3::new(340.1, 100.0, 290.0)), Vec3::Z * 20.0, &truss, Vec3::new(340.067, 101.0, 296.0), 5.000);
+    }
+
+    #[test]
+    fn clipping_an_edge_to_a_triangular_face_keeps_both_intersections() {
+        use glam::DVec2;
+        let face = [DVec2::ZERO, DVec2::X * 4.0, DVec2::Y * 4.0];
+        let edge = [DVec2::new(-2.0, 1.0), DVec2::new(6.0, 1.0)];
+        assert_eq!(clip_2d(&edge, &face), [DVec2::new(0.0, 1.0), DVec2::new(3.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_thin_wedges_crest_remains_the_contact_when_translated() {
+        let hull = Hull::new(Kind::Wedge, Vec3::new(2.0, 0.03125, 2.0));
+        let path = Vec3::NEG_Y * 20.0;
+        for y in [0.0, 98_304.0] {
+            let centre = Vec3::Y * y;
+            let ramp = Polytope::of_hull(&Affine3A::from_translation(centre), &hull);
+            let cube = Polytope::of_box(&Affine3A::from_translation(centre + Vec3::new(0.0, 6.0, 1.5)), Vec3::splat(0.5));
+            let (time, normal) = sweep(&cube, path, &ramp).unwrap();
+            let at = contact(&cube, path.as_dvec3(), time, normal, &ramp) - centre;
+            assert_eq!(at.y, hull.half.y);
+            assert_eq!(at.z, hull.half.z);
+            assert!(at.x.abs() <= 0.5);
+        }
     }
 }

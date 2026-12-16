@@ -217,7 +217,8 @@ async function mluaSysTree(luau, out) {
 // The vendored tree, built in `work`
 async function build(work, pin = readPin(), series = readSeries()) {
 	const lune = await archive(LUNE);
-	run(TAR, ["-xzf", lune, "-C", work], work);
+	// Only the workspace manifests, crates and licence are inputs to the patch and the vendored tree.
+	run(TAR, ["-xzf", lune, "-C", work, ...["Cargo.toml", "Cargo.lock", "crates", "LICENSE.txt"].map(name => "lune-0.10.4/" + name)], work);
 	applyPatchText(fs.readFileSync(path.join(ROOT, "patches", "lune.patch"), "utf8"), path.join(work, "lune-0.10.4"), "lune.patch");
 	const luau = path.join(work, "luau0-src");
 	await luauTree(pin, luau);

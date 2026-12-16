@@ -1499,6 +1499,12 @@ pub fn set_parent(engine: &Engine, id: InstanceId, parent: Option<InstanceId>) -
             crate::boundary::add_cost(seconds);
         }
     }
+    // On first placement, a scale changed while detached is visible before the Parent write returns.
+    if moved && crate::world::humanoid::resize_pending(&state) {
+        drop(state);
+        drop(hooks);
+        crate::world::humanoid::resize_on_placement(engine)?;
+    }
     Ok(())
 }
 

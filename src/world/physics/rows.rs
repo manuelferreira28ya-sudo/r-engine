@@ -598,6 +598,9 @@ pub trait Source {
     fn end_frame(&mut self, _state: &mut State) {}
     /// Riders linked to a floor across a gap in the most recent emission.
     fn supports(&self) -> &[(BodyId, BodyId)] { &[] }
+    /// Bodies with a moving control or an unfinished position correction this frame. A slack
+    /// cable may emit no velocity row at all while its motor takes up the remaining length.
+    fn driven_bodies(&self) -> &[BodyId] { &[] }
 }
 
 pub fn register(engine: &Engine, source: impl Source + 'static) {
@@ -724,6 +727,11 @@ impl Sources {
     pub fn record_support(&self, bodies: &mut Bodies) {
         for source in &self.list {
             if source.active() {
+                for &id in source.driven_bodies() {
+                    if bodies.live(id) && bodies.meta[id].prepared && !bodies.meta[id].held {
+                        bodies.meta[id].quiet = 0.0;
+                    }
+                }
                 for &(rider, floor) in source.supports() {
                     if bodies.live(rider) && bodies.live(floor) && bodies.meta[rider].prepared && !bodies.meta[rider].held
                         && rider != floor && bodies.meta[rider].world == bodies.meta[floor].world {

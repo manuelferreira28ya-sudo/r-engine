@@ -1,0 +1,43 @@
+# Topic: keep integer formatting defined at the limits of a double-to-integer conversion
+#
+# What it does: check the truncated integer's range before the C++ cast. A non-finite value or an overflow prints
+# the bits of the most negative signed integer. Positive unsigned values keep the entire upper half of the range.
+# Studio 0.751.0.7511587, server Play, 2026-12-16: %x of 2^64-2048, 2^64 and math.huge printed fffffffffffff800,
+# 8000000000000000 and 8000000000000000. The equivalent signed overflow was -9223372036854775808.
+#
+# Why upstream lacks it: out-of-range floating point conversions have no portable result. On x86-64 Windows GNU
+# the unsigned conversion returned zero for 1e20 and infinity, diverging from the strings probe on both sides.
+
+diff --git a/luau/VM/src/lstrlib.cpp b/luau/VM/src/lstrlib.cpp
+--- a/luau/VM/src/lstrlib.cpp
++++ b/luau/VM/src/lstrlib.cpp
+@@ -7,6 +7,7 @@
+ #include "lstring.h"
+ 
+ #include <ctype.h>
++#include <limits.h>
+ #include <string.h>
+ #include <stdio.h>
+ 
+@@ -1137,7 +1138,9 @@
+             case 'i':
+             {
+                 addInt64Format(form, formatIndicator, formatItemSize);
+-                snprintf(buff, sizeof(buff), form, static_cast<long long>(luaL_checknumber(L, arg)));
++                double argValue = luaL_checknumber(L, arg);
++                long long v = argValue >= -9223372036854775808.0 && argValue < 9223372036854775808.0 ? static_cast<long long>(argValue) : LLONG_MIN;
++                snprintf(buff, sizeof(buff), form, v);
+                 break;
+             }
+             case 'o':
+@@ -1147,7 +1150,9 @@
+             {
+                 double argValue = luaL_checknumber(L, arg);
+                 addInt64Format(form, formatIndicator, formatItemSize);
+-                unsigned long long v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
++                unsigned long long v = 1ull << 63;
++                if (argValue >= -9223372036854775808.0 && argValue < 18446744073709551616.0)
++                    v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
+                 snprintf(buff, sizeof(buff), form, v);
+                 break;
+             }

@@ -339,7 +339,6 @@ impl Controllers {
                 if previous != drive { rows::wake(state, input.root); }
             }
             None => {
-                scale::placed(state, input.id);
                 // In all four awake-state-machine takes, detaching or disabling
                 // a Humanoid preserved its last FloorMaterial until it sensed again.
                 let floor = state.dom.raw_get(input.id, self.names.floor).and_then(Value::as_enum).filter(|m| *m != self.names.air);
@@ -818,7 +817,6 @@ fn contact_torque(rows: &mut Vec<Row>, step: &Step<'_>, body: BodyId, upright: V
 
 pub(in crate::world) fn install(engine: &Rc<Engine>) -> Option<Handle> {
     seat::install(engine);
-    scale::install(engine);
     let controls = Rc::new(RefCell::new(Controllers { names: Names::new(&engine.reflection)?, rigs: Vec::new(), slots: Vec::new(),
         holders: Vec::new(), activity: activity::Activity::default(), changed: Vec::new(),
         walkers: walk::Batch::new(),

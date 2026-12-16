@@ -6,11 +6,14 @@ use crate::{Engine, InstanceId, State};
 
 #[derive(Default)]
 pub(in crate::world) struct Changes {
+    enabled: bool,
     pending: Vec<InstanceId>,
     slots: Vec<Option<(InstanceId, bool)>>,
 }
 
 impl Changes {
+    pub(in crate::world) fn pending(&self) -> bool { !self.pending.is_empty() }
+
     fn add(&mut self, humanoid: InstanceId, initial: bool) {
         let i = humanoid.index as usize;
         if self.slots.len() <= i { self.slots.resize(i + 1, None); }
@@ -31,11 +34,14 @@ impl Changes {
     }
 }
 
-pub(super) fn placed(state: &mut State, h: InstanceId) {
-    if state.dom.find_child(h, b"BodyHeightScale").is_some() { state.humanoids.scales.add(h, true); }
+pub(in crate::world) fn placed(state: &mut State, h: InstanceId) {
+    if state.humanoids.scales.enabled && state.dom.find_child(h, b"BodyHeightScale").is_some() {
+        state.humanoids.scales.add(h, true);
+    }
 }
 
-pub(super) fn install(engine: &Rc<Engine>) {
+pub(in crate::world) fn install(engine: &Rc<Engine>) {
+    engine.state.borrow_mut().humanoids.scales.enabled = true;
     let reflection = &engine.reflection;
     let (Some(humanoid), Some(number), Some(value), Some(name), Some(enabled), Some(rig_type)) = (
         reflection.class_id("Humanoid"), reflection.class_id("NumberValue"), reflection.name_id("Value"),
@@ -69,7 +75,9 @@ pub(super) fn install(engine: &Rc<Engine>) {
     for (class, prop) in [(number, value), (number, name), (number, parent), (humanoid, enabled), (humanoid, rig_type)] {
         let Some(info) = reflection.class_property(class, prop).cloned() else { continue };
         let previous = behaviors.find_setter(reflection, class, prop).cloned();
-        behaviors.add_setter(class, prop, Rc::new(move |lua, engine, id, value| {
+        let rename = prop == name && reflection.class_id("Instance").and_then(|base| behaviors.find_setter(reflection, base, name))
+            .zip(previous.as_ref()).is_some_and(|(base, old)| Rc::ptr_eq(base, old));
+        let setter: crate::services::SetterFn = Rc::new(move |lua, engine, id, value| {
             if let Some(set) = &previous {
                 set(lua, engine, id, value)?;
             } else {
@@ -78,7 +86,9 @@ pub(super) fn install(engine: &Rc<Engine>) {
             }
             apply(lua, engine)?;
             Ok(())
-        }));
+        });
+        if rename { behaviors.scale_rename = Some(setter.clone()); }
+        behaviors.add_setter(class, prop, setter);
     }
 }
 
@@ -86,10 +96,15 @@ pub(in crate::world) fn apply(lua: &Lua, engine: &Engine) -> LuaResult<()> {
     loop {
         let item = engine.state.borrow_mut().humanoids.scales.next();
         let Some((h, initial)) = item else { return Ok(()) };
-        let in_world = {
+        let activated = {
             let state = engine.state.borrow();
-            state.dom.get(h).is_some() && state.dom.is_descendant_of(h, engine.world().workspace)
+            state.dom.get(h).is_some() && (crate::world::humanoid::scaling_active(&state, h) || state.dom.is_descendant_of(h, engine.world().workspace))
         };
-        if in_world { crate::lua::stubs::resize_humanoid(lua, engine, h, initial)?; }
+        if activated {
+            crate::lua::stubs::resize_humanoid(lua, engine, h, initial)?;
+            if !initial && !engine.options.server() {
+                crate::services::accessories::height_changed(&mut engine.state.borrow_mut(), &engine.reflection, &engine.hooks.borrow(), h);
+            }
+        }
     }
 }

@@ -1,0 +1,4 @@
+[
+	{ "identity": { "userId": 101, "name": "FirstPlayer" } },
+	{ "identity": { "userId": 102, "name": "SecondPlayer" } }
+]

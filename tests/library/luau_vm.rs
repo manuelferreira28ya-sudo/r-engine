@@ -13,6 +13,35 @@ fn codegen_supported() -> bool {
     unsafe { mlua::ffi::luau_codegen_supported() != 0 }
 }
 
+/// Server Play in Studio 0.751.0.7511587. In particular, unsigned overflow on x86-64 Windows GNU
+/// used to depend on how the C++ compiler implemented an out-of-range conversion.
+#[test]
+fn format_integer_boundaries() -> Result<()> {
+    for jit in [false, true] {
+        let lua = Lua::new();
+        lua.enable_jit(jit);
+        lua.load(r#"
+            local function check(value, hex, signed)
+                assert(string.format("%x", value) == hex)
+                assert(string.format("%#X", value) == "0X" .. string.upper(hex))
+                assert(string.format("%d", value) == signed and string.format("%i", value) == signed)
+            end
+            check(3.75, "3", "3")
+            check(-1.5, "ffffffffffffffff", "-1")
+            check(2^63 - 1024, "7ffffffffffffc00", "9223372036854774784")
+            local min = "-9223372036854775808"
+            check(2^63 + 2048, "8000000000000800", min)
+            check(2^64 - 2048, "fffffffffffff800", min)
+            for _, value in {2^63, -2^63, 2^64, -2^63 - 2048, 1e20, -1e20, math.huge, -math.huge, 0/0} do
+                check(value, "8000000000000000", min)
+                assert(string.format("%u", value) == "9223372036854775808")
+                assert(string.format("%o", value) == "1000000000000000000000")
+            end
+        "#).set_name("format_integer_boundaries").exec()?;
+    }
+    Ok(())
+}
+
 /// table.find fast path: holes, start index bounds, identity, __eq, and a frozen 191232-case hash
 /// recorded on the unpatched VM. Runs once interpreted and once with JIT (native codegen) enabled
 /// when the CPU supports it.

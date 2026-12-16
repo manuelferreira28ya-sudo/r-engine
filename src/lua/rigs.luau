@@ -900,6 +900,31 @@ local function Scale(Model, Humanoid, BodyType, Proportion, Width, Height, Depth
 	end
 end
 
+-- A custom rig can also have a cached description after GetAppliedDescription. Check the original leg dimensions
+-- against the generated R15 template so that reading a description cannot disable an authored rig's leg correction.
+local function HasTemplateLegs(Model)
+	for _, Entry in R15_BODY do
+		local Kind = KindOf(Entry[2])
+		if Kind == "UpperLeg" or Kind == "LowerLeg" or Kind == "Foot" then
+			local Part = Model:FindFirstChild(Entry[2])
+			local Original = Part and Part:FindFirstChild("OriginalSize")
+			if not Original or not Original:IsA("Vector3Value") or Original.Value ~= Entry[3].Size then return false end
+			-- LegCorrection measures from the saved joint pivots. A standard-sized foot can still have
+			-- a custom ankle. Compare the saved values, which differ slightly from the attachment CFrames.
+			for _, Child in Entry[4] do
+				if Child[1] ~= "Attachment" or not string.match(Child[2], "RigAttachment$") then continue end
+				local Pivot = Part:FindFirstChild(Child[2])
+				local Saved = Pivot and Pivot:FindFirstChild("OriginalPosition")
+				if not Saved or not Saved:IsA("Vector3Value") then return false end
+				for _, Value in Child[4] do
+					if Value[2] == "OriginalPosition" and Saved.Value.Y ~= Value[3].Value.Y then return false end
+				end
+			end
+		end
+	end
+	return true
+end
+
 -- Studio 0.747 scaling-metadata: the first active write stored 16 part sizes
 -- and all 30 authored attachment positions. Later writes used these same originals.
 function Rigs.ChangeHeight(Humanoid, Initial)
@@ -909,9 +934,12 @@ function Rigs.ChangeHeight(Humanoid, Initial)
 	local Root = Model and Model:FindFirstChild("HumanoidRootPart")
 	if not Setting or not Setting:IsA("NumberValue") or not Root or not Root:IsA("BasePart") then return end
 	-- A description's saved body is already at its authored scale when it joins the world.
-	if Initial and Root:FindFirstChild("OriginalSize") and Humanoid:FindFirstChildOfClass("HumanoidDescription") then return end
 	local Height = Setting.Value
 	if Height ~= Height or math.abs(Height) == math.huge then return end
+	local OriginalRoot = Root:FindFirstChild("OriginalSize")
+	local Described = OriginalRoot and OriginalRoot:IsA("Vector3Value") and Humanoid:FindFirstChildOfClass("HumanoidDescription") and HasTemplateLegs(Model)
+	-- A detached scale write is applied when the character enters Workspace (Studio 0.751.0.7511587).
+	if Initial and Described and Root.Size.Y == (OriginalRoot.Value * Height).Y then return end
 	local function ShapeScale(Name)
 		local Setting = Humanoid:FindFirstChild(Name)
 		return if Setting and Setting:IsA("NumberValue") then math.clamp(Setting.Value, 0, 1) else 0
@@ -921,7 +949,12 @@ function Rigs.ChangeHeight(Humanoid, Initial)
 	local TorsoPivot = RigAttachment(Lower, "Root")
 	local LeftHip, RightHip = RigAttachment(Lower, "LeftHip"), RigAttachment(Lower, "RightHip")
 	local RootPivot = if TorsoPivot and LeftHip and RightHip then RigAttachment(Root, "Root") else nil
-	local Correction = LegCorrection(Model, Lower, BodyType, Proportion)
+	-- humanoid_descriptions, 0.747.0.7471481 (client and server): writing 1.1 on a description rig leaves the legs
+	-- at their authored proportions. Scale rounds each vector product to float32 before multiplying by Height.
+	local Correction = if Described then nil else LegCorrection(Model, Lower, BodyType, Proportion)
+	local function ScaledY(Original, Factor)
+		return if Described then ((Original * Factor) * Height).Y else (Original.Y * Factor) * Height
+	end
 	for _, Part in Model:GetChildren() do
 		local Kind = KindOf(Part.Name)
 		if not Part:IsA("BasePart") or (Part ~= Root and Kind == nil) then continue end
@@ -932,13 +965,13 @@ function Rigs.ChangeHeight(Humanoid, Initial)
 		end
 		if Kind == "Head" then continue end
 		local Factor = VerticalFactor(Kind, BodyType, Proportion) * (Correction and Correction[Part] or 1)
-		local Y = (Original.Y * Factor) * Height
+		local Y = ScaledY(Original, Factor)
 		if Size.Y ~= Y then Part.Size = V(Size.X, Y, Size.Z) end
 		if Part ~= Root or Lower then
 			for _, A in Part:GetChildren() do
 				if not A:IsA("Attachment") or A == RootPivot then continue end
 				local P = RawGet(A, "CFrame").Position
-				local NewY = if Part == Root then P.Y * (Part.Size.Y / Size.Y) else (KeepVector(A, "OriginalPosition", P).Y * Factor) * Height
+				local NewY = if Part == Root then P.Y * (Part.Size.Y / Size.Y) else ScaledY(KeepVector(A, "OriginalPosition", P), Factor)
 				if P.Y ~= NewY then MoveTo(A, V(P.X, NewY, P.Z), true) end
 			end
 		end
@@ -955,7 +988,8 @@ function Rigs.ChangeHeight(Humanoid, Initial)
 	UpdateMotorOffsets(Model, true)
 	-- scaling-joint-owner and hip-levels: either child-owned leg can supply the
 	-- height. A child-owned root on its own gave zero HipHeight.
-	Humanoid.HipHeight = StandingHipHeight(Model, Root, Lower)
+	local _, _, Foot = BoundLeg(Model, Lower, "Right")
+	Humanoid.HipHeight = if Described and Foot then LegHipHeight(Model, Root, Foot) else StandingHipHeight(Model, Root, Lower)
 end
 
 -- Marks a cached description body template with static properties that create no instances ("Player" name and black body parts
@@ -1044,7 +1078,11 @@ local function AddScale(Humanoid, Name, Number)
 	R.SetParent(Value, Humanoid)
 end
 
+local CLONE_ERROR = "Humanoid:ApplyDescription: HumanoidDescription could not be cloned. Is Archivable set to false?"
+
 function Rigs.FromDescription(Description, R6)
+	-- Reject before muting writes or building a partial model.
+	if not Description.Archivable then error(CLONE_ERROR, 0) end
 	local Named = R.DescriptionAssets(Description)
 	if Named then
 		Missing("Players", `CreateHumanoidModelFromDescription (the description's assets: {Named})`)
@@ -1201,6 +1239,8 @@ function Rigs.ApplyDescription(Humanoid, Description, Method)
 	if not Humanoid:IsDescendantOf(game) then
 		error("Humanoid::ApplyDescription() DataModel was not available", 0)
 	end
+	-- Studio 0.751 rejects an uncloneable description before changing the old appearance.
+	if not Description.Archivable then error(CLONE_ERROR, 0) end
 	local Named = R.DescriptionAssets(Description)
 	if Named then
 		Missing("Humanoid", `{Method} (the description's assets: {Named})`)
@@ -1245,23 +1285,29 @@ function Rigs.ApplyDescription(Humanoid, Description, Method)
 			end
 		end
 	end
+	-- The caller may pass the cached description itself. Copy its children before destroying the old tree.
+	local Copy = Description:Clone()
+	if not Copy then error(CLONE_ERROR, 0) end
 	local Old = Humanoid:FindFirstChildOfClass("HumanoidDescription")
 	if Old then
 		Old:Destroy()
 	end
-	local Copy = Description:Clone()
 	Copy.Name = "HumanoidDescription"
 	Copy.Parent = Humanoid
 end
 
--- Humanoid:GetAppliedDescription (measured as above): a new copy of the Humanoid's HumanoidDescription each call, out of the
--- DataModel and named HumanoidDescription, or a new blank description when it has none
+-- Humanoid:GetAppliedDescription returns a detached copy of the cached description. In humanoid_descriptions (Studio
+-- 0.747.0.7471481, both sides) the plain and stripped rigs each had no description before this read, then the next
+-- ApplyDescription removed one before installing its replacement. Keep the blank cache on the Humanoid in the DataModel.
 function Rigs.AppliedDescription(Humanoid)
 	local Kept = Humanoid:FindFirstChildOfClass("HumanoidDescription")
-	local Copy = if Kept then Kept:Clone() else nil
-	if not Copy then
-		return Create("HumanoidDescription")
+	if not Kept then
+		Kept = Create("HumanoidDescription")
+		if not Humanoid:IsDescendantOf(game) then return Kept end
+		R.SetParent(Kept, Humanoid)
 	end
+	local Copy = Kept:Clone()
+	if not Copy then return nil end
 	Copy.Name = "HumanoidDescription"
 	return Copy
 end

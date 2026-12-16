@@ -52,8 +52,13 @@ use crate::{
     value::{Str, Value},
 };
 
+mod studio_tests;
+pub use studio_tests::StudioTests;
+
 #[derive(Debug, Clone)]
 pub struct RecordArgs {
+    /// Run the place's own registered TestService tests on every side after startup.
+    pub studio_tests: Option<StudioTests>,
     pub engine: launch::Args,
     pub harness: String,
     /// The harness's text when it came with the run instead of in the file [`Self::harness`] names (a `--batch` job's
@@ -670,6 +675,7 @@ pub fn parse(args: &[String], record: bool) -> Result<RecordArgs, String> {
         engine.place = Some("game".into());
     }
     let value = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned();
+    let studio_tests = studio_tests::parse(args, record, &mut engine)?;
     let loopback = engine.run_context.as_deref() == Some("loopback");
     // (a loopback run without a harness boots both sides from the place's own scripts: an empty path)
     let harness = match value("--harness") {
@@ -755,7 +761,7 @@ pub fn parse(args: &[String], record: bool) -> Result<RecordArgs, String> {
         .map(|text| text.parse::<usize>().ok().filter(|&n| n > 0).ok_or("--max-output-bytes: not a positive byte count"))
         .transpose()?;
     let timing_check = record && (args.iter().any(|arg| arg == "--timing-check") || crate::env_track::var(crate::env_track::Key::R_ENGINE_TIMING_CHECK).as_deref() == Some("1"));
-    Ok(RecordArgs { engine, harness, harness_text: None, out, seconds, fps, context, model_assets, animations, frame_times, script_timeout, script_timeouts, max_wall_seconds, max_output_bytes, timing_check, clock_probe: None, latency, record_server, record_client, receive_buffer, host_clock })
+    Ok(RecordArgs { studio_tests, engine, harness, harness_text: None, out, seconds, fps, context, model_assets, animations, frame_times, script_timeout, script_timeouts, max_wall_seconds, max_output_bytes, timing_check, clock_probe: None, latency, record_server, record_client, receive_buffer, host_clock })
 }
 
 /// The exit code of a run whose status is `error` (its harness or a frame failed), with its summary printed and
@@ -1091,8 +1097,19 @@ fn run_in(emulator: &Emulator, args: &RecordArgs, host: &Host) -> Result<Done, S
 }
 
 /// A run's summary once its frames ran; its status line counts from `started`.
-pub(crate) fn run_done(emulator: &Emulator, args: &RecordArgs, host: &Host, ran: Ran, started: std::time::Instant) -> Result<Done, String> {
+pub(crate) fn run_done(emulator: &Emulator, args: &RecordArgs, host: &Host, mut ran: Ran, started: std::time::Instant) -> Result<Done, String> {
     let engine = &emulator.engine;
+    let tests = args.studio_tests.as_ref().map(|_| studio_tests::collect(emulator)).transpose().map_err(|error| error.to_string())?;
+    let pending = if engine.options.server() {
+        engine_lua::stubs::pending_receipts(&emulator.lua)
+    } else {
+        engine.peer_server().map_or(0, |(lua, _)| engine_lua::stubs::pending_receipts(&lua))
+    };
+    if pending > 0 && ran.code == 0 {
+        ran.code = EXIT_RUN_ERROR;
+        ran.status = "error".into();
+        ran.failure.get_or_insert_with(|| format!("{pending} offline receipt handler(s) did not finish within --seconds"));
+    }
     let spooled = engine.state.borrow_mut().output.take_spool();
     let state = engine.state.borrow();
     let output: Vec<Json> = state.output.entries.iter().map(crate::output::Entry::json).collect();
@@ -1105,7 +1122,8 @@ pub(crate) fn run_done(emulator: &Emulator, args: &RecordArgs, host: &Host, ran:
     }
     let unemulated = unemulated(engine);
     let used = unemulated_count(&unemulated);
-    let line = format!("{}: run {}; {} frames; {lines} output lines; {errors} errors{used}; {:.2}s", host.name, ran.status, ran.frames + 1, started.elapsed().as_secs_f64());
+    let test_counts = tests.as_ref().zip(args.studio_tests.as_ref()).map(|(report, options)| studio_tests::finish(report, options, errors, &mut ran)).unwrap_or_default();
+    let line = format!("{}: run {}; {} frames; {lines} output lines; {errors} errors{used}{test_counts}; {:.2}s", host.name, ran.status, ran.frames + 1, started.elapsed().as_secs_f64());
     let mut summary = json!({
         "status": ran.status,
         "harness": ran.harness.to_string_lossy(),
@@ -1116,6 +1134,9 @@ pub(crate) fn run_done(emulator: &Emulator, args: &RecordArgs, host: &Host, ran:
         "errors": errors,
         "output": output,
     });
+    if let Some(report) = tests {
+        summary["studioTests"] = report;
+    }
     if let Some(scene) = &state.physics {
         summary["physicsClock"] = scene.clock_summary(&state, engine.world().workspace);
     }
@@ -1692,7 +1713,11 @@ fn begin_side(lua: &Lua, engine: &Rc<Engine>, args: &RecordArgs, side: crate::lo
     }
     let begun = if boots {
         crate::loopback::boot(lua, engine, side)?;
-        idle_begun(lua, engine)?
+        let mut begun = idle_begun(lua, engine)?;
+        if let Some(tests) = &args.studio_tests {
+            begun.harness_call = studio_tests::begin(lua, engine, tests).map_err(|error| error.to_string())?;
+        }
+        begun
     } else {
         begin_run_as(lua, engine, args, false, Some(side))?
     };
@@ -2577,6 +2602,9 @@ fn context_table(lua: &Lua, engine: &Rc<Engine>, checkpoint: &Rc<Checkpoint>, sp
     // time it takes (it may yield) is the request's, and a string it returns is the error the request fails with (lua/server.luau)
     if let Some(on_request) = crate::lua::stubs::on_request(lua) {
         context.set("OnRequest", on_request)?;
+    }
+    if let Some(deliver) = crate::lua::stubs::deliver_receipt(lua) {
+        context.set("DeliverReceipt", deliver)?;
     }
     // Context.Secret(Name, Value, Domain): the Secret HttpService:GetSecret would return for that secret, the domain a host,
     // `*.` and a host, or `*` for any. A server's GetSecret(Name) returns a new one from then on. Context.RevealSecret(Secret):

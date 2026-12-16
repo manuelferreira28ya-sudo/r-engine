@@ -863,6 +863,12 @@ pub(crate) fn callback_set(lua: &Lua, value: &LuaValue) -> LuaResult<()> {
     Ok(())
 }
 
+/// The script that installed a callback, if the caller's context was not the default one.
+pub(crate) fn callback_registrar(lua: &Lua, callback: LuaFunction) -> LuaResult<Option<LuaThread>> {
+    let Some(threads) = lua.app_data_ref::<CallbackThreads>() else { return Ok(None) };
+    threads.setters.raw_get(callback)
+}
+
 /// R.RunOwn(Self, Callback, Finished, ...): a BindableFunction's callback run as a client runs it (measured, a 0.747 client and
 /// server: tools/parity/probes/engine_threads.luau):
 /// - on a thread of its own whose bottom it is, so `debug.info(2)` in it is nil, a traceback in it lists its own frames, and the

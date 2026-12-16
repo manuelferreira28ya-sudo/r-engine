@@ -26,6 +26,7 @@ r-engine record --harness path/to/Harness.luau --out out/scene --roots "game/sha
 r-object video out/scene/scene.rbxm --playback out/scene/playback.json --duration 3
 r-engine run --harness path/to/Probe.luau --seconds 1     # JSON status + timestamped output (no recording)
 r-engine run --harness path/to/Server.luau --run-context server --seconds 60   # Play-mode server (`@done` stops early)
+r-engine run --studio-tests --offline --rojo game/default.project.json --seconds 5     # Run a place's registered TestService cases
 r-engine run --batch jobs.json                            # Many runs in one process ("Batches" below); `--batch -` reads the jobs from standard input
 r-engine record --service ...                             # Run via warm background service
 r-engine record ... --profile                             # Print wall-time phase breakdown to stderr
@@ -45,7 +46,13 @@ r-engine serve --warm --roots "game/shared;game/src" --assets-at ReplicatedStora
 
 **Lune scripts (`r-engine lune`):** `r-engine lune <script.luau> [--] [args...]` runs a standalone Lune script, outside r-engine's engine and with no harness: its `require` gives Lune's seven core libraries (`@lune/fs`, `@lune/luau`, `@lune/process`, `@lune/roblox`, `@lune/serde`, `@lune/stdio`, `@lune/task`), `process.args` holds the arguments after the script, and its files run in r-engine's Luau VM, compiled to native code where the machine supports it. `print` writes to stdout and `warn` to stderr. The command exits with the code the script passes to `process.exit`, else 0, or 1 when the script raises an error; with no arguments it prints its usage and exits 2. `r-engine lune --batch <jobs.json>` runs `{"workers": 4, "jobs": [{"id": "a", "script": "a.luau", "args": ["x"]}, ...]}` on `workers` threads (as many as the machine's processors when not given). Its jobs share compiled bytecode, the output of `git show <hash>:<path>`, and the files and folders read by relative paths inside the current folder until a job writes, copies, moves or removes something there. It prints one line, `{"results": [{"id", "code", "wallSeconds", "output"}, ...]}` in the jobs' order (`output`: what the job printed, stdout and stderr together; `"trace": true` on a job adds `trace`, its read set: `cacheable`, `files`, `dirs`, `stats`, `env`, `gitShows`), and exits 0 once every job has ended.
 
+## Studio playtests
+
+`r-engine run --studio-tests` boots the game's own scripts in loopback Studio Play. `--test-delay` controls when the runner starts, `--test-filter` accepts a JSON filter or file, and `--expect-tests` checks the selected count across all sides. See [Run a Studio test suite offline](studio-tests.md) for a runnable example, failure rules and the `studioTests` report. The runner is separate from harness mode.
+
 ## Harnesses and `Context`
+
+In a server harness, `Context.DeliverReceipt(receiptType, receipt)` calls a registered local handler and returns its decision. See the [synthetic receipt example](studio-tests.md#exercise-a-receipt-handler).
 
 A harness is a `ModuleScript` mounted at `ReplicatedStorage.RInterfaceFixtures.<name>` that returns either `function(Context)` or `{ Run = function(Context) ... end }`.
 

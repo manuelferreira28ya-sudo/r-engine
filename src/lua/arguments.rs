@@ -71,7 +71,7 @@ pub(crate) const CHECKED_STAND_INS: &[(&str, &str)] = &[
     ("TextFilterResult", "GetChatForUserAsync"), ("TextFilterResult", "GetNonChatStringForUserAsync"),
     ("TextService", "FilterAndTranslateStringAsync"), ("TextService", "FilterStringAsync"),
     ("UserInputService", "GamepadSupports"), ("UserInputService", "GetGamepadConnected"), ("UserInputService", "GetGamepadState"),
-    ("UserInputService", "GetImageForKeyCode"), ("UserInputService", "GetStringForKeyCode"), ("UserInputService", "GetSupportedGamepadKeyCodes"),
+    ("UserInputService", "GetImageForKeyCode"), ("UserInputService", "GetSupportedGamepadKeyCodes"),
     ("UserInputService", "IsGamepadButtonDown"), ("UserInputService", "IsKeyDown"), ("UserInputService", "IsMouseButtonPressed"),
     ("UserService", "GetUserInfosByUserIdsAsync"),
 ];
@@ -123,6 +123,7 @@ pub(crate) const CHECKED_EMULATED: &[(&str, &str)] = &[
     ("InsertService", "CreateMeshPartAsync"),
     ("LayerCollector", "GetGuiObjectsAtPosition"),
     ("Lighting", "SetMinutesAfterMidnight"),
+    ("MarketplaceService", "BindReceiptHandler"),
     ("MeshPart", "ApplyMesh"),
     ("Model", "MoveTo"), ("Model", "ScaleTo"), ("Model", "TranslateBy"), ("Model", "move"),
     ("ParticleEmitter", "Emit"),
@@ -136,11 +137,13 @@ pub(crate) const CHECKED_EMULATED: &[(&str, &str)] = &[
     // (tools/parity/probes/terrain_material_colors.luau)
     ("Terrain", "GetMaterialColor"),
     ("Terrain", "SetMaterialColor"),
-    ("TestService", "Check"), ("TestService", "Error"), ("TestService", "Message"), ("TestService", "Warn"),
+    ("TestService", "Check"), ("TestService", "Error"), ("TestService", "Fail"), ("TestService", "Message"),
+    ("TestService", "RegisterSuite"), ("TestService", "RegisterTest"), ("TestService", "Require"), ("TestService", "RunTestsAsync"), ("TestService", "Warn"),
     ("TextService", "GetTextSize"),
     ("TweenService", "GetValue"), ("TweenService", "SmoothDamp"),
     ("UIPageLayout", "JumpTo"), ("UIPageLayout", "JumpToIndex"),
-    ("UserInputService", "CreateVirtualInput"),
+    ("UserInputService", "CreateVirtualInput"), ("UserInputService", "GetStringForKeyCode"),
+    ("UserInputService", "IsNavigationGamepad"), ("UserInputService", "SetNavigationGamepad"),
     ("WireframeHandleAdornment", "AddText"),
 ];
 

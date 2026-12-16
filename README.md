@@ -1,5 +1,15 @@
 # r-engine — Emulated Roblox Engine in Rust
 
+This fork tracks [Anime-Vanguards/r-engine](https://github.com/Anime-Vanguards/r-engine) and adds an offline [Studio test runner](docs/studio-tests.md). It also extends walking paths, distance constraints, tool grips, controller input, avatar scaling and receipt handler tests. The [engine contract](docs/engine.md#known-limitations) describes the remaining gaps.
+
+After building from source, run the included project with a server and two clients.
+
+```sh
+target/release/r-engine run --offline --studio-tests --rojo examples/studio-tests/default.project.json --client-profile examples/studio-tests/clients.json --expect-tests 7 --seconds 3 --unemulated error
+```
+
+The test runner and compatibility changes in this fork were developed with OpenAI Codex. The original project description and attribution follow.
+
 `r-engine` runs Roblox Luau code outside Roblox Studio and the Roblox client. It emulates Roblox instances (using Studio reflection properties, defaults, and events), Roblox datatypes, deferred signals, a virtual-time `RunService` scheduler, standard services (`TweenService`, `Players`, `CollectionService`, `HttpService`, ...), `require` over Rojo project layouts, 3D world queries (CFrames, raycasts, shape casts, particle emits, sounds), and a 3D recorder whose output [r-object](https://github.com/Anime-Vanguards/r-object) renders to video.
 
 All Luau executes inside an embedded, patched Luau VM (`mlua`) compiled directly into the Rust crate.

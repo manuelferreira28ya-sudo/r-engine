@@ -1129,7 +1129,7 @@ pub fn cast_box(near: &[(InstanceId, Entry)], sees: impl Fn(InstanceId, &Entry) 
             if best.is_some_and(|hit| hit.distance <= distance) || !sees(*part, entry) {
                 continue;
             }
-            let position = convex::contact(&shape.moved(direction.as_dvec3() * t), normal, &other);
+            let position = convex::contact(&shape, direction.as_dvec3(), t, normal, &other);
             best = Some(Hit { part: *part, position, normal: normal.as_vec3(), distance });
             continue;
         }
@@ -1161,7 +1161,7 @@ pub(crate) fn cast_polytope(near: &[(InstanceId, Entry)], sees: impl Fn(Instance
         if best.is_some_and(|hit| hit.distance <= distance) || !sees(*part, entry) {
             continue;
         }
-        let position = convex::contact(&moving.moved(direction.as_dvec3() * t), normal, &other);
+        let position = convex::contact(moving, direction.as_dvec3(), t, normal, &other);
         best = Some(Hit { part: *part, position, normal: normal.as_vec3(), distance });
     }
     best

@@ -34,7 +34,8 @@ pub(crate) fn image_cloned(engine: &Engine, pairs: &[(InstanceId, InstanceId)]) 
     Ok(())
 }
 
-pub(crate) static SERVICES: &str = include_str!("services.luau");
+// Keep the test registry in the services chunk, with its casts, engine primitives and bytecode cache.
+pub(crate) static SERVICES: &str = concat!(include_str!("services.luau"), "\n", include_str!("receipts.luau"), "\n", include_str!("studio_tests.luau"), "\n", include_str!("test_service.luau"));
 pub(crate) static SERVER: &str = include_str!("server.luau");
 pub(crate) static PROFILE: &str = include_str!("profile.luau");
 /// The avatar rigs (both sides; R.Rigs loads them at a run's first rig)
@@ -55,6 +56,23 @@ pub const SET_JOIN_DATA: &str = "r-engine.setjoindata";
 /// server's scripts make of Roblox's services
 pub fn on_request(lua: &Lua) -> Option<LuaFunction> {
     lua.named_registry_value::<LuaTable>(STUBS).ok()?.raw_get("OnRequest").ok()?
+}
+
+/// A server harness can exercise its game's receipt callbacks with a synthetic receipt.
+pub(crate) fn deliver_receipt(lua: &Lua) -> Option<LuaFunction> {
+    lua.named_registry_value::<LuaTable>(STUBS).ok()?.raw_get("DeliverReceipt").ok()?
+}
+
+pub(crate) fn studio_test_runner(lua: &Lua) -> LuaResult<LuaFunction> {
+    lua.named_registry_value::<LuaTable>(STUBS)?.raw_get("RunStudioTests")
+}
+
+pub(crate) fn studio_test_report(lua: &Lua) -> LuaResult<Option<LuaTable>> {
+    lua.named_registry_value::<LuaTable>(STUBS)?.raw_get("StudioTestReport")
+}
+
+pub(crate) fn pending_receipts(lua: &Lua) -> usize {
+    lua.named_registry_value::<LuaTable>(STUBS).ok().and_then(|r| r.raw_get("PendingReceipts").ok()).unwrap_or_default()
 }
 
 /// The reports the engine's Luau makes, on its `R`:
@@ -611,6 +629,21 @@ pub fn load(lua: &Lua, engine: &Rc<Engine>) -> LuaResult<()> {
     r.set("Cost", costs)?;
     // the side the scripts play on, "client" or "server"; nil in an edit run, which is both (lua/sides.rs)
     r.set("Side", super::sides::side(engine).map(super::sides::Side::name))?;
+    r.set("PlayTest", engine.options.studio && !engine.options.edit_mode())?;
+    // A yielded handler's owner can stop before it returns. A waiter must not hang in that case.
+    let e = engine.clone();
+    r.set("CanResume", super::lua_fn(lua, move |_, thread: LuaThread| Ok(crate::scheduler::can_resume(&e, &thread)))?)?;
+    r.set("CallbackRegistrar", super::lua_fn(lua, super::bindable::callback_registrar)?)?;
+    r.set("ReportText", super::lua_fn(lua, |_, text: LuaString| Ok(text.to_string_lossy()))?)?;
+    // TestFailure reports the script and line that made the check, past the engine's Luau.
+    let e = engine.clone();
+    r.set("TestLocation", super::lua_fn(lua, move |lua, ()| {
+        // SAFETY: the running thread's state, valid while the callback runs
+        let (script, line) = unsafe {
+            (super::script_of_thread(lua.state()), super::script_frame(lua.state(), |_, _, line| line))
+        };
+        Ok((script.map(|id| instance_value(lua, &e, id)).transpose()?, line.unwrap_or(0)))
+    })?)?;
     let e = engine.clone();
     r.set(
         "Charge",

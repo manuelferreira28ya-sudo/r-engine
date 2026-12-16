@@ -189,6 +189,76 @@ impl Tools {
     }
 }
 
+/// Studio 0.750 in Play: these four properties are views of Grip. A write changes Grip (and the
+/// held RightGrip's C1) without a second change event for the vector property. GripForward is LookVector.
+pub(super) fn install_grip(behaviors: &mut super::Behaviors, reflection: &Reflection) {
+    use crate::{lua::convert, world::frame};
+    use glam::{Affine3A, Vec3A};
+    let (Some(tool), Some(grip)) = (reflection.class_id("Tool"), reflection.name_id("Grip")) else { return };
+    for key in ["Grip", "GripPos", "GripRight", "GripUp", "GripForward"] {
+        let Some(id) = reflection.name_id(key) else { continue };
+        let Some(info) = reflection.class_property(tool, id).cloned() else { continue };
+        if id != grip {
+            behaviors.add_getter(tool, id, super::getter(move |_, engine, tool| {
+                let pose = frame::affine_of(engine.state.borrow().dom.raw_get(tool, grip));
+                let v = match key {
+                    "GripPos" => pose.translation,
+                    "GripRight" => pose.matrix3.x_axis,
+                    "GripUp" => pose.matrix3.y_axis,
+                    _ => -pose.matrix3.z_axis,
+                };
+                Ok(LuaValue::Vector(mlua::Vector::new(v.x, v.y, v.z)))
+            }));
+        }
+        behaviors.add_setter(tool, id, Rc::new(move |lua, engine, tool, value| {
+            let value = convert::coerce(lua, engine, &info, &value)?;
+            let held = frame::affine_of(engine.state.borrow().dom.raw_get(tool, grip));
+            let pose = match &value {
+                Value::Vector3(v) => {
+                    let v = Vec3A::new(v.x, v.y, v.z);
+                    if key == "GripPos" {
+                        Affine3A { translation: v, ..held }
+                    } else {
+                        Affine3A { matrix3: grip_rotation(held.matrix3, key, v), ..held }
+                    }
+                }
+                _ => frame::stored_transform(&frame::affine_of(Some(&value))),
+            };
+            let next = frame::cframe_value(&pose);
+            if crate::lua::instance::set_property(engine, tool, grip, next.clone()) {
+                let weld = {
+                    let state = engine.state.borrow();
+                    let tools = &state.collection.tools;
+                    tools.names.and_then(|names| {
+                        let owner = tools.held.iter().find(|h| h.tool == tool)?.holder;
+                        grip_holding(&state, &engine.reflection, &names, owner, tool).map(|weld| (weld, names.c1))
+                    })
+                };
+                if let Some((weld, c1)) = weld {
+                    crate::lua::instance::set_property(engine, weld, c1, next);
+                }
+            }
+            Ok(())
+        }));
+    }
+}
+
+/// Keep the requested direction and the roll implied by the previous secondary axis. Studio uses
+/// the X direction for a zero vector and a fixed basis when the two directions are parallel.
+fn grip_rotation(old: glam::Mat3A, key: &str, value: glam::Vec3A) -> glam::Mat3A {
+    use glam::{Mat3A, Vec3A};
+    let axis = value.try_normalize().unwrap_or(Vec3A::X);
+    let fallback = Mat3A::from_cols(-Vec3A::Y, Vec3A::X, -Vec3A::Z);
+    let cross = if key == "GripUp" { old.x_axis.cross(axis) } else { axis.cross(old.y_axis) };
+    if cross.length_squared() < 1e-12 { return fallback; }
+    let orthogonal = cross.normalize();
+    match key {
+        "GripRight" => Mat3A::from_cols(axis, orthogonal.cross(axis), orthogonal),
+        "GripUp" => Mat3A::from_cols(axis.cross(orthogonal), axis, orthogonal),
+        _ => Mat3A::from_cols(orthogonal, orthogonal.cross(axis), -axis),
+    }
+}
+
 pub(crate) fn install(state: &mut State, reflection: &Reflection, server: bool) {
     let class = |name| reflection.class_id(name);
     let name = |name| reflection.name_id(name);

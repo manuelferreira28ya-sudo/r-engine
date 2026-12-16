@@ -21,6 +21,7 @@ mod lighting_changed;
 pub mod input_actions;
 pub mod json;
 pub mod localization;
+mod navigation;
 pub mod context_actions;
 pub(crate) mod core_settings;
 #[cfg(test)]
@@ -99,6 +100,8 @@ pub struct Behaviors {
     twins: FxHashMap<(ClassId, NameId), NameId>,
     getters: FxHashMap<(ClassId, NameId), GetterFn>,
     setters: FxHashMap<(ClassId, NameId), SetterFn>,
+    /// The NumberValue rename hook. Ordinary names still take the base write path when this is the only override.
+    pub(crate) scale_rename: Option<SetterFn>,
     /// The host's layers are being installed ([`Self::layers_install`])
     installing_layers: bool,
     /// The methods and the getters the host's layers registered, which the engine's Luau defaults, loaded after them, leave alone
@@ -1078,6 +1081,7 @@ pub fn install(engine: &Rc<Engine>) {
     install_data_model(&mut behaviors, &reflection, &options);
     install_workspace_and_camera(&mut behaviors, &reflection, &options);
     install_players(engine, &mut behaviors, &reflection, &options);
+    tools::install_grip(&mut behaviors, &reflection);
     install_constrained_values(&mut behaviors, &reflection);
     install_run_service(engine, &mut behaviors, &reflection, &options);
     install_topbar(engine);
@@ -1106,7 +1110,7 @@ pub fn install(engine: &Rc<Engine>) {
     query::install(engine, &mut behaviors);
     // (on every side: a playing client answers its members as a server does, measured)
     encoding::install(engine, &mut behaviors);
-    // PathfindingService:CreatePath and the Paths, every one NoPath
+    // PathfindingService requests and walking paths on supported ground
     pathfinding::install(engine, &mut behaviors);
     // TextService's and Chat's text filter, which filters nothing offline
     text_filter::install(engine, &mut behaviors);
@@ -1411,6 +1415,7 @@ fn install_players(engine: &Rc<Engine>, behaviors: &mut Behaviors, reflection: &
             players::install(&mut engine.state.borrow_mut(), reflection, server);
             tools::install(&mut engine.state.borrow_mut(), reflection, server);
             accessories::install(&mut engine.state.borrow_mut(), reflection, server);
+            accessories::install_description_colours(behaviors, reflection);
             let mut hooks = engine.hooks.borrow_mut();
             // Joining player setup (containers, team auto-assignment + Team.PlayerAdded, Players.PlayerAdded) runs before
             // Players.ChildAdded (measured in Studio 0.747, tools/parity/probes/loopback/team_join.luau).
@@ -2204,7 +2209,7 @@ fn install_gui_and_input(behaviors: &mut Behaviors, reflection: &Reflection, opt
                 behaviors.add_method(input, n, constant(|_| Ok(LuaValue::Boolean(false))));
             }
         }
-        for member in ["GetKeysPressed", "GetMouseButtonsPressed", "GetConnectedGamepads", "GetNavigationGamepads", "GetSupportedGamepadKeyCodes", "GetGamepadState"] {
+        for member in ["GetKeysPressed", "GetMouseButtonsPressed", "GetConnectedGamepads", "GetSupportedGamepadKeyCodes", "GetGamepadState"] {
             if let Some(n) = name(reflection, member) {
                 behaviors.add_method(input, n, constant(|lua| Ok(LuaValue::Table(lua.create_table()?))));
             }
@@ -2219,16 +2224,7 @@ fn install_gui_and_input(behaviors: &mut Behaviors, reflection: &Reflection, opt
             // (a key's image is a Roblox asset the client picks: a stand-in)
             behaviors.add_method(input, n, stand_in("UserInputService", "GetImageForKeyCode", |lua| string_value(lua, "")));
         }
-        if let Some(n) = name(reflection, "GetStringForKeyCode") {
-            behaviors.add_method(input, n, method(|lua, engine, _, args| {
-                let item = match args.get(1) {
-                    LuaValue::UserData(ud) => ud.borrow::<super::lua::types::LEnumItem>().ok().map(|i| i.0),
-                    _ => None,
-                };
-                let text = item.map(|i| engine.reflection.enum_item_info(i).name.to_string()).unwrap_or_default();
-                Ok(values([string_value(lua, &text)?]))
-            }));
-        }
+        navigation::install(behaviors, reflection, input);
     }
 }
 
@@ -2479,7 +2475,6 @@ fn install_read_only_answers(behaviors: &mut Behaviors, reflection: &Reflection,
         ("Players", "ClassicChat", true),
         ("TextChatService", "ChatTranslationEnabled", true),
         ("VRService", "ThirdPersonFollowCamEnabled", true),
-        ("TestService", "Enabled", true),
         ("Terrain", "IsSmooth", true),
     ];
     for &(class_name, member, value) in flags {

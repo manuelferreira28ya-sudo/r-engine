@@ -26,6 +26,121 @@ fn check(source: &str) {
     check_with(Options { physics: true, mode: "play".into(), ..Options::default() }, &format!("{setup}\n{source}"), 4.0);
 }
 
+/// Studio 0.750: a 7-stud rope catches a falling cube 5 studs below its anchor.
+/// The distance is available immediately, while Active waits for the step.
+#[test]
+fn rope_catches_a_falling_body_and_tracks_enabled_and_attachment_changes() {
+    check(r#"
+        workspace.Gravity = 196.2
+        local a, b, r, u, v = pair("RopeConstraint", true)
+        b.CFrame -= Vector3.yAxis * 5
+        r.Length = 7
+        assert(not r.Active and r.CurrentDistance == 5)
+        step(1)
+        assert(r.Active and r.CurrentDistance > 5 and r.CurrentDistance < 6)
+        step(53)
+        near(b.Position.Y, 33, 0.06)
+        near(b.AssemblyLinearVelocity.Y, 0, 0.001)
+        near(r.CurrentDistance, (v.WorldPosition - u.WorldPosition).Magnitude, 0.0001)
+        r.Enabled = false
+        assert(not r.Active)
+        step(8)
+        assert(r.CurrentDistance > 8)
+        r.Enabled = true
+        assert(not r.Active)
+        step(22)
+        assert(r.Active)
+        near(r.CurrentDistance, 7, 0.06)
+        r.Length = 4
+        step(25)
+        near(r.CurrentDistance, 4, 0.06)
+        r.Attachment0 = nil
+        assert(not r.Active and r.CurrentDistance == 0)
+        r.Attachment0, r.Parent = u, workspace
+        b.Parent = nil
+        assert(not r.Active and r.CurrentDistance == 0)
+        b.Parent = workspace
+        r.Parent = nil
+        assert(not r.Active and r.CurrentDistance == 0)
+        r.Parent = workspace
+        v.Parent, v.Position = a, Vector3.new(3, 4, 0)
+        step(2)
+        assert(not r.Active and r.CurrentDistance == 5)
+        r.Length, r.Restitution = -1, 2
+        assert(r.Length == 0 and r.Restitution == 1)
+        r.WinchTarget, r.WinchSpeed, r.WinchForce, r.WinchResponsiveness = -1, -2, -3, 0
+        assert(r.WinchTarget == 0 and r.WinchSpeed == 0 and r.WinchForce == 0 and r.WinchResponsiveness == 5)
+        r.WinchResponsiveness = 400
+        assert(r.WinchResponsiveness == 200)
+        local ok, err = pcall(function() r:GetDebugAppliedForce(0) end)
+        assert(not ok and string.find(err, "Querying applied forces", 1, true))
+    "#);
+}
+
+#[test]
+fn rope_permits_slack_and_inward_motion_and_shares_an_outward_impact() {
+    check(r#"
+        local a, b, r = pair("RopeConstraint", false)
+        r.Length = 4
+        step(2)
+        assert(r.Active and r.CurrentDistance == 0)
+        b.AssemblyLinearVelocity = Vector3.xAxis * 6
+        step(15)
+        near(a.Position.X, 0, 0.001)
+        near(b.Position.X, 1.5, 0.02)
+        step(40)
+        near(r.CurrentDistance, 4, 0.06)
+        near(a.AssemblyLinearVelocity.X, 3, 0.001)
+        near(b.AssemblyLinearVelocity.X, 3, 0.001)
+        b.AssemblyLinearVelocity = -Vector3.xAxis * 2
+        step(8)
+        near(a.AssemblyLinearVelocity.X, 3, 0.001)
+        near(b.AssemblyLinearVelocity.X, -2, 0.001)
+        assert(r.CurrentDistance < 3.5)
+    "#);
+}
+
+#[test]
+fn rope_uses_both_local_frames_and_wakes_after_its_hidden_anchor_moves() {
+    check(r#"
+        local a, b, r, u, v = pair("RopeConstraint", true)
+        a.CanTouch, a.CanQuery = false, false
+        b.CanTouch, b.CanQuery = false, false
+        a.CFrame *= CFrame.Angles(0, 0, math.pi / 2)
+        b.CFrame -= 9 * Vector3.yAxis
+        u.Position, v.Position = -Vector3.xAxis, Vector3.yAxis
+        r.Length = 5
+        near(r.CurrentDistance, 7, 0.0001)
+        step(75)
+        near(b.Position.Y, 33, 0.06)
+        a.CFrame += 2 * Vector3.yAxis
+        step(18)
+        near(b.Position.Y, 35, 0.06)
+        u.Position = Vector3.zero
+        step(18)
+        near(b.Position.Y, 36, 0.06)
+        near(b.AssemblyLinearVelocity.Magnitude, 0, 0.001)
+    "#);
+}
+
+#[test]
+fn rope_bounces_radially_and_applies_tension_at_the_attachment() {
+    check(r#"
+        local _, bounce, r = pair("RopeConstraint", true)
+        local _, arm, other, u, v = pair("RopeConstraint", true)
+        bounce.CFrame += 4 * Vector3.xAxis
+        arm.CFrame += 4 * Vector3.xAxis
+        u.Position, v.Position = Vector3.yAxis, Vector3.yAxis
+        r.Length, other.Length, r.Restitution = 4, 4, 0.5
+        bounce.AssemblyLinearVelocity = 8 * Vector3.xAxis
+        arm.AssemblyLinearVelocity = 8 * Vector3.xAxis
+        step(4)
+        near(bounce.AssemblyLinearVelocity.X, -4, 0.01)
+        assert(arm.AssemblyAngularVelocity.Z > 1)
+        assert(arm.AssemblyLinearVelocity.X > 0 and arm.AssemblyLinearVelocity.X < 8)
+    "#);
+}
+
 /// r-engine public issue 101: a Rotate holds its two parts as a free hinge about its frames' Z axis (Studio 0.747
 /// and 0.749, tools/physics/scenarios/legacy-joints/rotate-hand-hung.luau): a part hung under an anchored one stays, keeps a
 /// spin about the axis and loses one across it, also when it enters the Workspace after its Rotate; a disabled Rotate holds nothing

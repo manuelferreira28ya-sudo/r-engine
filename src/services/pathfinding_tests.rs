@@ -1,6 +1,5 @@
-//! PathfindingService and its Paths (pathfinding.rs): what CreatePath answers and refuses, that every computation ends in NoPath,
-//! reported once, and when and where in the frame it answers. Measured rules: tools/parity/probes/pathfinding.luau,
-//! pathfinding_compute.luau.
+//! PathfindingService and its Paths (pathfinding.rs). Measured arguments and scheduling: tools/parity/probes/pathfinding.luau,
+//! pathfinding_compute.luau. Grounded cases below include the synthetic Studio 0.750.0.7502041 server measurements.
 
 use std::rc::Rc;
 
@@ -148,10 +147,10 @@ fn create_path_answers_a_path_and_checks_its_argument() {
     }
 }
 
-/// ComputeAsync and the service's calls check their arguments at once, yield, and leave NoPath with no waypoints and no change
+/// In an empty world the calls check their arguments at once, yield, and leave NoPath with no waypoints and no change
 /// signal; each member reports itself once, however often it is called.
 #[test]
-fn a_computation_ends_in_no_path_and_reports_itself() {
+fn an_unsupported_computation_ends_in_no_path_and_reports_itself() {
     for options in [play(), server()] {
         let (lines, missing) = run(
             options,
@@ -322,4 +321,373 @@ fn an_edit_run_answers_too() {
     );
     done(&lines);
     assert_eq!(missing, ["Path.ComputeAsync 1"]);
+}
+
+const SCENE: &str = r##"
+local service = game:GetService("PathfindingService")
+local v = Vector3.new
+local function block(position, size)
+    local part = Instance.new("Part")
+    part.Size = size
+    part.Anchored = true
+    part.Position = position
+    part.Parent = workspace
+    return part
+end
+local a, b = v(0, 2, 0), v(20, 2, 0)
+local success, noPath = Enum.PathStatus.Success, Enum.PathStatus.NoPath
+"##;
+
+fn walk(source: &str) {
+    for options in [play(), server()] {
+        let (lines, missing) = run(options, &format!("{SCENE}\n{source}\nprint('done')"), 6.0);
+        done(&lines);
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+}
+
+#[test]
+fn grounded_points_follow_the_floor_and_keep_their_types() {
+    walk(r##"
+        local floor = block(v(0, -1, 0), v(200, 2, 200))
+        local path = service:FindPathAsync(a, b)
+        local points, coordinates = path:GetWaypoints(), path:GetPointCoordinates()
+        assert(path.Status == success and #points == 6 and #coordinates == 6)
+        for i, point in points do
+            assert(typeof(point) == "PathWaypoint" and point.Action == Enum.PathWaypointAction.Walk)
+            assert(point.Label == "Plastic" and point.Position == v((i-1)*4, 0, 0))
+            assert(coordinates[i] == point.Position)
+        end
+        assert(not pcall(function() points[1].Label = "changed" end))
+        points[1], coordinates[2] = nil, nil
+        assert(path:GetWaypoints()[1].Position == Vector3.zero and path:GetPointCoordinates()[2] == v(4, 0, 0))
+        local changes = 0
+        path.Changed:Connect(function() changes += 1 end)
+        path:GetPropertyChangedSignal("Status"):Connect(function() changes += 1 end)
+        path:ComputeAsync(a, a)
+        assert(path.Status == noPath and #path:GetWaypoints() == 0)
+        floor.Material = Enum.Material.Concrete
+        path:ComputeAsync(a, v(19, 2, 0))
+        local again = path:GetWaypoints()
+        assert(#again == 6 and again[5].Position.X == 16 and again[6].Position.X == 19 and again[3].Label == "Concrete")
+        local ends = service:CreatePath({WaypointSpacing = math.huge})
+        ends:ComputeAsync(a, v(19, 2, 0))
+        assert(#ends:GetWaypoints() == 2 and changes == 0)
+    "##);
+}
+
+#[test]
+fn rerouting_checks_the_whole_segment_and_the_live_world() {
+    walk(r##"
+        block(v(0, -1, 0), v(200, 2, 200))
+        local p = service:CreatePath({AgentCanJump = false})
+        local blocked, unblocked = {}, {}
+        p.Blocked:Connect(function(index) table.insert(blocked, index) end)
+        p.Unblocked:Connect(function(index) table.insert(unblocked, index) end)
+        p:ComputeAsync(a, b)
+        assert(p:CheckOcclusionAsync(1) == -1)
+        for _, i in {0, 7} do
+            local ok, err = pcall(p.CheckOcclusionAsync, p, i)
+            assert(not ok and err == "Start point value is invalid", err)
+        end
+        local wall = block(v(10, 9, 0), v(3, 18, 18))
+        assert(p:CheckOcclusionAsync(1) == 3 and p:CheckOcclusionAsync("2") == 3 and p:CheckOcclusionAsync(3) == -1)
+        assert(#blocked == 1 and blocked[1] == 3 and #unblocked == 0)
+        wall.CanCollide = false
+        assert(p:CheckOcclusionAsync(1) == -1)
+        task.wait(0.2)
+        assert(#unblocked == 1 and unblocked[1] == 4)
+        wall.CanCollide = true
+        p:ComputeAsync(a, b)
+        assert(p.Status == success and p:CheckOcclusionAsync(1) == -1)
+        local detour, points = 0, p:GetPointCoordinates()
+        for i, point in points do
+            detour = math.max(detour, math.abs(point.Z))
+            if i > 1 then
+                assert((points[i-1] - point).Magnitude <= 4.001)
+                for j = 0, 50 do
+                    local sample = points[i-1]:Lerp(point, j / 50)
+                    assert(math.abs(sample.X - 10) >= 3.5 or math.abs(sample.Z) >= 11)
+                end
+            end
+        end
+        assert(detour >= 11 and points[1] == Vector3.zero and points[#points] == v(20, 0, 0))
+        p:ComputeAsync(a, b)
+        for i, point in p:GetPointCoordinates() do assert(point == points[i]) end
+        wall:Destroy()
+        p:ComputeAsync(a, b)
+        assert(#p:GetWaypoints() == 6)
+    "##);
+}
+
+#[test]
+fn agent_size_headroom_and_disconnected_floors() {
+    walk(r##"
+        local floor = block(v(10, -1, 0), v(32, 2, 12))
+        local south = block(v(10, 6, -4), v(1, 12, 5))
+        local north = block(v(10, 6, 4), v(1, 12, 5))
+        local settings = {AgentCanJump = false, AgentRadius = "1", WaypointSpacing = 2}
+        local slim = service:CreatePath(settings)
+        settings.AgentRadius = 2
+        local wide = service:CreatePath(settings)
+        local function expect(p, status, count)
+            p:ComputeAsync(a, b)
+            assert(p.Status == status and #p:GetWaypoints() == count, tostring(p.Status))
+        end
+        expect(slim, success, 11)
+        expect(wide, noPath, 0)
+        south:Destroy()
+        north:Destroy()
+        local lintel = block(v(11, 5, 0), v(0.1, 2, 20))
+        expect(slim, noPath, 0)
+        local short = service:CreatePath({AgentCanJump=false, AgentHeight=3, WaypointSpacing=math.huge})
+        expect(short, success, 2)
+        lintel:Destroy()
+        floor:Destroy()
+        local left = block(v(0, -1, 0), v(20, 2, 20))
+        local right = block(v(20, -1, 0), v(20, 2, 20))
+        expect(short, success, 2)
+        right.Position += v(2, 0, 0)
+        assert(short:CheckOcclusionAsync(1) == 2)
+        expect(short, noPath, 0)
+        assert(short:CheckOcclusionAsync(1) == -1)
+        right.Position -= v(2, 0, 0)
+        expect(short, success, 2)
+    "##);
+}
+
+#[test]
+fn humanoid_models_are_not_walls_or_support() {
+    walk(r##"
+        local floor = block(v(0, 319, 0), v(120, 2, 100))
+        local rig = Instance.new("Model", workspace)
+        local humanoid = Instance.new("Humanoid", rig)
+        humanoid.RequiresNeck = false
+        local function body(name, position, size)
+            local p = block(position, size)
+            p.Name = name
+            p.Parent = rig
+            return p
+        end
+        local root = body("HumanoidRootPart", v(0, 323, 0), v(2, 2, 1))
+        body("Torso", root.Position, root.Size)
+        body("Head", v(0, 324.5, 0), v(2, 1, 1))
+        body("Left Leg", v(-0.5, 321, 0), v(1, 2, 1))
+        body("Right Leg", v(0.5, 321, 0), v(1, 2, 1))
+        local path = service:CreatePath({AgentCanJump=false, AgentRadius=2})
+        local from, goal = v(-30, 323, 0), v(30, 323, 0)
+        local function straight(a, b, count)
+            path:ComputeAsync(a, b)
+            local points = path:GetWaypoints()
+            assert(path.Status == success and #points == count)
+            for _, pt in points do assert(pt.Position.Y == 320 and pt.Position.Z == 0) end
+            assert(path:CheckOcclusionAsync(1) == -1)
+        end
+        straight(root.Position, goal, 9)
+        straight(goal, root.Position, 9)
+        straight(from, goal, 16)
+        rig:Destroy()
+        rig = Instance.new("Model", workspace)
+        Instance.new("Humanoid", rig)
+        local wall = body("Wall", v(0, 324, 0), v(4, 8, 4))
+        straight(from, goal, 16)
+        wall.Parent = workspace
+        wall.Name = "HumanoidRootPart"
+        assert(path:CheckOcclusionAsync(1) > 0)
+        path:ComputeAsync(v(0, 323, 0), goal)
+        assert(path.Status == noPath and #path:GetWaypoints() == 0)
+        path:ComputeAsync(from, goal)
+        local detour = 0
+        for _, pt in path:GetWaypoints() do detour = math.max(detour, math.abs(pt.Position.Z)) end
+        assert(path.Status == success and detour >= 4)
+        wall:Destroy()
+        local curb = block(v(0, 320.2, 0), v(4, 0.4, 100))
+        path:ComputeAsync(from, goal)
+        assert(path.Status == success and #path:GetWaypoints() == 17 and path:CheckOcclusionAsync(1) == -1)
+    "##);
+}
+
+#[test]
+fn only_close_opposing_floor_edges_span_a_seam() {
+    walk(r##"
+        local path = service:CreatePath({AgentCanJump=false})
+        for _, axis in {Vector3.xAxis, Vector3.zAxis} do
+            local size = v(30, 2, 30) + axis * 10
+            local left, right = block(v(0, 419, 0), size), block(v(0, 419, 0), size)
+            local a, b = v(0, 422, 0) - 23*axis, v(0, 422, 0) + 23*axis
+            local function separate(width)
+                left.Position = v(0, 419, 0) - (20 + width/2)*axis
+                right.Position = v(0, 419, 0) + (20 + width/2)*axis
+            end
+            for _, width in {0.02, 0.1, 0.5, 1, 1.5, 1.99} do
+                separate(width)
+                path:ComputeAsync(a, b)
+                assert(path.Status == success and #path:GetWaypoints() == 13)
+                assert(path:CheckOcclusionAsync(1) == -1)
+            end
+            separate(2)
+            assert(path:CheckOcclusionAsync(1) > 0)
+            for _, width in {2, 2.1, 3, 5} do
+                separate(width)
+                path:ComputeAsync(a, b)
+                assert(path.Status == noPath and #path:GetWaypoints() == 0)
+            end
+            left:Destroy()
+            right:Destroy()
+        end
+        -- Both axes are close, but there are no facing edges. A sliver of overlap
+        -- too narrow for the agent is not a bridge either.
+        local left = block(v(-10.5, 419, -10.5), v(20, 2, 20))
+        local right = block(v(10.5, 419, 10.5), v(20, 2, 20))
+        for _, shift in {0, 2} do
+            right.Position -= v(0, 0, shift)
+            path:ComputeAsync(left.Position + v(0,3,0), right.Position + v(0,3,0))
+            assert(path.Status == noPath)
+        end
+    "##);
+}
+
+#[test]
+fn small_curbs_raise_the_walk_and_require_headroom() {
+    walk(r##"
+        block(v(0, 419, 0), v(80, 2, 30))
+        local a, b = v(-23, 422, 0), v(23, 422, 0)
+        local path = service:CreatePath({AgentCanJump=false})
+        local curb = block(v(0, 420.5, 0), v(6, 1, 30))
+        curb.Material = Enum.Material.Concrete
+        local function rise(height)
+            curb.Size = v(6, height, 30)
+            curb.Position = v(0, 420 + height/2, 0)
+        end
+        for _, height in {0.02, 0.1, 0.25, 0.5, 0.75, 1} do
+            rise(height)
+            path:ComputeAsync(a, b)
+            local points = path:GetWaypoints()
+            assert(path.Status == success and #points == 13 and path:CheckOcclusionAsync(1) == -1)
+            local peak = 420
+            for _, pt in points do
+                peak = math.max(peak, pt.Position.Y)
+                assert(pt.Action == Enum.PathWaypointAction.Walk and pt.Position.Z == 0)
+            end
+            assert(math.abs(peak - 420 - height) < 0.03)
+        end
+        local roof = block(v(0, 425.5, 0), v(5, 1, 30))
+        assert(path:CheckOcclusionAsync(1) > 0)
+        path:ComputeAsync(a, b)
+        assert(path.Status == noPath)
+        roof.Position += v(0, 1, 0)
+        path:ComputeAsync(v(0, 422, 0), b)
+        assert(path.Status == success and path:GetWaypoints()[1].Position.Y == 421)
+        assert(path:CheckOcclusionAsync(1) == -1)
+        roof:Destroy()
+        rise(1.01)
+        assert(path:CheckOcclusionAsync(1) > 0)
+        for _, height in {1.01, 1.25, 1.5, 4} do
+            rise(height)
+            path:ComputeAsync(a, b)
+            assert(path.Status == noPath and #path:GetWaypoints() == 0)
+        end
+    "##);
+}
+
+#[test]
+fn a_needed_jump_stays_unsupported() {
+    let (lines, missing) = run(server(), &format!(r##"{SCENE}
+        block(v(-21, 419, 0), v(40, 2, 30))
+        block(v(21, 419, 0), v(40, 2, 30))
+        local path = service:CreatePath({{AgentCanJump=true}})
+        path:ComputeAsync(v(-23, 422, 0), v(23, 422, 0))
+        assert(path.Status == noPath and #path:GetWaypoints() == 0)
+        print("done")
+    "##), 1.0);
+    done(&lines);
+    assert_eq!(missing, ["Path.ComputeAsync 1"]);
+}
+
+#[test]
+fn obsolete_computations_never_overwrite_a_route() {
+    walk(r##"
+        block(v(0, -1, 0), v(200, 2, 200))
+        local p = service:CreatePath({AgentCanJump = false})
+        p:ComputeAsync(a,b)
+        assert(not pcall(p.ComputeAsync, p, a, v(5000, 2, 0)))
+        assert(not pcall(p.ComputeAsync, p, nil, b))
+        block(v(10, 8, 0), v(5, 16, 200))
+        local thread = task.spawn(function() p:ComputeAsync(a,b) end)
+        task.cancel(thread)
+        task.wait(0.3)
+        assert(p.Status == success and #p:GetWaypoints() == 6)
+        p:ComputeAsync(a,b)
+        assert(p.Status == noPath and #p:GetPointCoordinates() == 0)
+    "##);
+}
+
+#[test]
+fn distant_walls_and_nested_worlds_use_workspace_geometry_only() {
+    walk(r##"
+        local origin = v(865, 0, 335)
+        local from, goal = origin + v(-20, 2, 0), origin + v(20, 2, 0)
+        block(origin - Vector3.yAxis, v(100, 2, 80))
+        local wall = block(origin + v(0, 10, 0), v(3, 20, 18))
+        local other = Instance.new("WorldModel", workspace)
+        local divider = block(origin + v(0, 10, 0), v(2, 20, 100))
+        divider.Parent = other
+        local sphere = block(origin + v(32, 2, 24), v(4,4,4))
+        sphere.Shape = Enum.PartType.Ball
+        local p = service:CreatePath({AgentCanJump=false, AgentRadius=2})
+        p:ComputeAsync(from, goal)
+        local detour = 0
+        for _, pt in p:GetWaypoints() do detour = math.max(detour, math.abs(pt.Position.Z - origin.Z)) end
+        assert(p.Status == success and detour >= 11)
+        wall.CFrame *= CFrame.Angles(0, math.rad(35), 0)
+        p:ComputeAsync(from, goal)
+        assert(p.Status == success and p:CheckOcclusionAsync(1) == -1)
+        local previous
+        for _, point in p:GetPointCoordinates() do
+            if previous then
+                for i = 0, 20 do
+                    local q = wall.CFrame:PointToObjectSpace(previous:Lerp(point, i/20))
+                    assert(math.abs(q.X) >= 3.5 or math.abs(q.Z) >= 11)
+                end
+            end
+            previous = point
+        end
+        wall.Parent = other
+        p:ComputeAsync(from, goal)
+        assert(p.Status == success and #p:GetWaypoints() == 11)
+    "##);
+}
+
+#[test]
+fn an_unsupported_collider_raises_in_strict_mode_without_changing_the_previous_path() {
+    let options = Options { unemulated: crate::UnemulatedMode::Error, ..server() };
+    let (lines, missing) = run(options, &format!(r##"{SCENE}
+        block(v(0, -1, 0), v(200, 2, 200))
+        local p = service:CreatePath()
+        p:ComputeAsync(a, b)
+        local sphere = block(v(10, 2, 0), v(4,4,4))
+        sphere.Shape = Enum.PartType.Ball
+        local ok, err = pcall(p.ComputeAsync, p, a, b)
+        assert(not ok and string.find(err, "Path.ComputeAsync is not emulated", 1, true))
+        assert(p.Status == success and #p:GetWaypoints() == 6)
+        print("done")
+    "##), 1.0);
+    done(&lines);
+    assert_eq!(missing, ["Path.ComputeAsync 1"]);
+}
+
+#[test]
+fn unsupported_queries_still_report_themselves() {
+    let (lines, missing) = run(server(), &format!(r##"{SCENE}
+        block(v(0, -1, 0), v(200, 2, 200))
+        for _, parameters in {{ {{Costs = {{Water = 10}}}}, {{AgentCanClimb = true}}, {{PathSettings = {{SupportPartialPath = true}}}},
+            {{WaypointSpacing = 1e-20}}, {{AgentRadius = math.huge}}, {{AgentHeight = 0}} }} do
+            local path = service:CreatePath(parameters)
+            path:ComputeAsync(a,b)
+            assert(path.Status == noPath and #path:GetWaypoints() == 0)
+        end
+        print("done")
+    "##), 2.0);
+    done(&lines);
+    assert_eq!(missing, ["Path.ComputeAsync 6"]);
 }

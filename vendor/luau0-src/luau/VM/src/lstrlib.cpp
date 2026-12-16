@@ -7,6 +7,7 @@
 #include "lstring.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -1137,7 +1138,9 @@ static int str_format(lua_State* L)
             case 'i':
             {
                 addInt64Format(form, formatIndicator, formatItemSize);
-                snprintf(buff, sizeof(buff), form, static_cast<long long>(luaL_checknumber(L, arg)));
+                double argValue = luaL_checknumber(L, arg);
+                long long v = argValue >= -9223372036854775808.0 && argValue < 9223372036854775808.0 ? static_cast<long long>(argValue) : LLONG_MIN;
+                snprintf(buff, sizeof(buff), form, v);
                 break;
             }
             case 'o':
@@ -1147,7 +1150,9 @@ static int str_format(lua_State* L)
             {
                 double argValue = luaL_checknumber(L, arg);
                 addInt64Format(form, formatIndicator, formatItemSize);
-                unsigned long long v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
+                unsigned long long v = 1ull << 63;
+                if (argValue >= -9223372036854775808.0 && argValue < 18446744073709551616.0)
+                    v = (argValue < 0) ? (unsigned long long)(long long)argValue : (unsigned long long)argValue;
                 snprintf(buff, sizeof(buff), form, v);
                 break;
             }

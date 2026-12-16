@@ -1,0 +1,21 @@
+{
+	"name": "OfflinePlaytest",
+	"tree": {
+		"$className": "DataModel",
+		"Players": {
+			"$className": "Players",
+			"$properties": { "CharacterAutoLoads": false }
+		},
+		"ServerScriptService": {
+			"$className": "ServerScriptService",
+			"RoundTests": { "$path": "RoundTests.server.luau" }
+		},
+		"StarterPlayer": {
+			"$className": "StarterPlayer",
+			"StarterPlayerScripts": {
+				"$className": "StarterPlayerScripts",
+				"PlayerTests": { "$path": "PlayerTests.client.luau" }
+			}
+		}
+	}
+}

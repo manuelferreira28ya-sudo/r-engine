@@ -156,6 +156,8 @@ pub struct Names {
 struct Kept {
     /// Listed for the step ([`Humanoids::placed`])
     placed: bool,
+    /// Once the first placement has activated scaling, changing a detached rig still resizes it.
+    placed_once: bool,
     state: u8,
     /// Not stepped with a root since it came into the Workspace
     fresh: bool,
@@ -188,7 +190,7 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { placed: false, state: RUNNING, fresh: true, owned: false, healthy: [false; 2], asked: None, lived: false, neck: false, necked: false, root: None, joint: None, unevaluated: None, disabled: 0, walk: None, jump: false, moving: false, move_fraction: 1.0 }
+        Kept { placed: false, placed_once: false, state: RUNNING, fresh: true, owned: false, healthy: [false; 2], asked: None, lived: false, neck: false, necked: false, root: None, joint: None, unevaluated: None, disabled: 0, walk: None, jump: false, moving: false, move_fraction: 1.0 }
     }
 }
 
@@ -568,8 +570,10 @@ pub(super) fn entered(state: &mut State, reflection: &Reflection, node: Instance
 
 /// A Humanoid in the Workspace starts over, stepped from the next step on.
 fn start_over(state: &mut State, node: InstanceId, with_model: bool) {
+    super::physics::humanoid::scale::placed(state, node);
     let humanoids = &mut state.humanoids;
     let kept = humanoids.kept.entry(node).or_default();
+    kept.placed_once = true;
     (kept.state, kept.fresh, kept.owned, kept.healthy, kept.asked) = (RUNNING, true, false, [false; 2], None);
     (kept.neck, kept.necked) = (false, false);
     if !kept.placed {
@@ -581,6 +585,19 @@ fn start_over(state: &mut State, node: InstanceId, with_model: bool) {
     if let Some(holder) = state.dom.at(node).parent {
         limbs_reset(state, holder);
     }
+}
+
+pub(super) fn scaling_active(state: &State, id: InstanceId) -> bool {
+    state.humanoids.kept.get(&id).is_some_and(|kept| kept.placed_once)
+}
+
+pub(crate) fn resize_pending(state: &State) -> bool { state.humanoids.scales.pending() }
+
+pub(crate) fn resize_on_placement(engine: &Engine) -> LuaResult<()> {
+    if let Some(lua) = crate::lua::raw::engine_lua(engine) {
+        super::physics::humanoid::scale::apply(&lua, engine)?;
+    }
+    Ok(())
 }
 
 /// Lists a Humanoid in the Workspace that came without a walk of its tree (a level of a lazily made plan) when something is asked of it.
@@ -666,9 +683,9 @@ pub(crate) fn idle(state: &State) -> bool {
 pub(crate) fn step(lua: &Lua, engine: &Rc<Engine>, delta: f64) -> LuaResult<()> {
     if engine.options.physics {
         super::ownership::update(engine);
-        super::physics::humanoid::scale::apply(lua, engine)?;
-        if engine.options.server() { super::physics::humanoid::seat::advance(engine); }
     }
+    super::physics::humanoid::scale::apply(lua, engine)?;
+    if engine.options.physics && engine.options.server() { super::physics::humanoid::seat::advance(engine); }
     let (names, mut placed) = {
         let mut state = engine.state.borrow_mut();
         let Some(names) = state.humanoids.names.clone() else { return Ok(()) };
@@ -1437,6 +1454,10 @@ fn charge(engine: &Engine, names: &Names, id: InstanceId, [loose, placed]: [f64;
 
 pub(super) fn install(engine: &Rc<Engine>) {
     let reflection = engine.reflection.clone();
+    // Scale changes are visible to scripts even in play runs without the movement solver.
+    if !engine.options.edit_mode() {
+        super::physics::humanoid::scale::install(engine);
+    }
     if engine.options.physics && !engine.options.edit_mode() {
         let control = super::physics::humanoid::install(engine);
         engine.state.borrow_mut().humanoids.control = control;

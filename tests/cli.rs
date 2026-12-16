@@ -25,3 +25,6 @@ mod harness_privacy;
 
 #[path = "cli/reflection_database.rs"]
 mod reflection_database;
+
+#[path = "cli/studio_tests.rs"]
+mod studio_tests;

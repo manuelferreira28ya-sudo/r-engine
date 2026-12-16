@@ -195,12 +195,19 @@ mod tests {
             let output = child.output().unwrap();
             let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             assert!(!output.status.success(), "the child went on past the assertion\n{stdout}\n{stderr}");
-            #[cfg(windows)]
+            // Luau/Common.h uses __debugbreak on MSVC. MinGW on x86 emits an invalid instruction
+            // for __builtin_trap, so Windows reports STATUS_ILLEGAL_INSTRUCTION instead.
+            #[cfg(all(windows, not(all(target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))))]
             assert_eq!(output.status.code(), Some(0x8000_0003_u32 as i32), "{stderr}");
+            #[cfg(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))]
+            assert_eq!(output.status.code(), Some(0xc000_001d_u32 as i32), "{stderr}");
             let reported = stderr.lines().find(|line| line.starts_with("r-engine: Luau assertion failed: ")).unwrap_or_else(|| panic!("no assertion line\n{stderr}"));
             assert!(reported.contains(" at ") && reported.contains("lapi.cpp:") && reported.ends_with("; job assert-job"), "{reported}");
             assert!(stderr.lines().any(|line| line == "r-engine: Luau assertion failed in script Assert:3"), "{stderr}");
-            let payload = stdout.lines().find(|line| line.starts_with("{\"results\"")).unwrap_or_else(|| panic!("no results\n{stdout}"));
+            // With one test thread, libtest writes "test <name> ... " before the child's output on the same line.
+            let payload = stdout.lines().map(|line| {
+                line.strip_prefix("test ").and_then(|s| s.split_once(" ... ")).map_or(line, |(_, output)| output)
+            }).find(|line| line.starts_with("{\"results\"")).unwrap_or_else(|| panic!("no results\n{stdout}"));
             let payload: Json = serde_json::from_str(payload).unwrap();
             let results = payload["results"].as_array().unwrap();
             assert_eq!(results[0], json!({ "id": "done", "code": 0, "summary": "kept" }));

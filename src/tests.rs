@@ -19950,6 +19950,12 @@ fn getclass_costs_what_a_client_spends_finding_and_answering() {
 }
 
 
+#[path = "play_compatibility_tests.rs"]
+mod play_compatibility_tests;
+
+#[path = "test_service_tests.rs"]
+mod test_service_tests;
+
 /// TestService writes its Output lines as Studio does (measured, Studio 0.750: a server Script in a play session and the edit
 /// DataModel alike): Message an info line, Error an error line, Warn a warning and Check an error line when the condition is false,
 /// each `TestService: <text>`, or `TestService.<source's Name>(<line>): <text>` with a source; the line rounded half away from

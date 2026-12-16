@@ -126,6 +126,7 @@ enum Write {
     Volume(u32),
     Parent,
     Name,
+    ScaleName,
     Slow,
 }
 
@@ -265,6 +266,9 @@ fn compute_member(engine: &Engine, class: ClassId, key: NameId) -> Member {
                     Write::Parent
                 } else if base_setter(K::Name) {
                     Write::Name
+                } else if name == K::Name as NameId && behaviors.scale_rename.as_ref()
+                    .zip(behaviors.find_setter(reflection, class, name)).is_some_and(|(scale, found)| Rc::ptr_eq(scale, found)) {
+                    Write::ScaleName
                 } else {
                     Write::Slow
                 }
@@ -274,7 +278,7 @@ fn compute_member(engine: &Engine, class: ClassId, key: NameId) -> Member {
                     _ => Write::Slow,
                 }
             };
-            if matches!(member.write, Write::Plain(_) | Write::Name) {
+            if matches!(member.write, Write::Plain(_) | Write::Name | Write::ScaleName) {
                 member.write_plan = linstance::write_plan(engine, class, name);
                 if let Write::Plain(index) = member.write
                     && member.write_plan.flags & linstance::write_flags::VOLUME != 0
@@ -2010,7 +2014,7 @@ unsafe fn newindex_fast(state: *mut ffi::lua_State) -> Out {
                     Err(_) => Out::Slow,
                 }
             }
-            Write::Name => {
+            Write::Name | Write::ScaleName => {
                 // (a number is written as its text, as the setter writes it, so a number written again changes nothing and costs
                 // an unchanged write: measured, Studio 0.747, a headless client and a server, a Folder's Name written 5 again and
                 // again 0.074-0.079 us against "5" 0.065, where r-engine charged a changed write each time, 0.33)
@@ -2018,6 +2022,9 @@ unsafe fn newindex_fast(state: *mut ffi::lua_State) -> Out {
                     ffi::lua_tolstring(state, 3, std::ptr::null_mut());
                 }
                 let Some(bytes) = arg_bytes(state, 3) else { return Out::Slow };
+                // Only becoming the height value can synchronously resize a rig. Keep unrelated NumberValue
+                // writes on the same work clock as the base Name setter, including duplicate writes.
+                if member.write == Write::ScaleName && bytes == b"BodyHeightScale" { return Out::Slow; }
                 linstance::script_set_property_planned(engine, id, K::Name as NameId, Value::String(super::convert::property_text(bytes)), &member.write_plan);
                 Out::Ret(0)
             }
