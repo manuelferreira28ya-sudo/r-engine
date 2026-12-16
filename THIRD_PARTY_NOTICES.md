@@ -4,6 +4,14 @@ r-engine is licensed under the GNU General Public License, version 2 or (at your
 ([LICENSE](LICENSE)), GPL-2.0-or-later for short. It includes, or is built from,
 the third-party components below, each under its own license.
 
+## Terrain format reference
+
+The independent reader in [saved.rs](src/world/terrain/saved.rs) uses the file layout
+documented by [Rook](https://github.com/AsyncFinn/rook/blob/81690e1c417c5c73b09e9330461990cf2bfc1985/docs/behavior/terrain/voxels.md)
+at revision `81690e1c417c`. Copyright 2026 The Rook Contributors.
+See the project's [Apache License 2.0](https://github.com/AsyncFinn/rook/blob/81690e1c417c5c73b09e9330461990cf2bfc1985/LICENSE)
+and [notice](https://github.com/AsyncFinn/rook/blob/81690e1c417c5c73b09e9330461990cf2bfc1985/NOTICE).
+
 ## Vendored source code
 
 | Component | Where | License | License text | Changes |

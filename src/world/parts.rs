@@ -13,7 +13,7 @@
 //!   outside every world.
 //! - GetConnectedParts(true) is every part a walk over those joints reaches (anchored ones too, past them), an empty list outside
 //!   every world: in a component that holds an anchored part, the order a stack walk from the part finds them in ([`stack_walk`]); in
-//!   one that holds none, its assembly's tree from the root, each part before its children, the child its newest joint holds first
+//!   one that holds none, its assembly's tree from the root, each part before its children, the last listed joint's child first
 //!   ([`assembly_tree`], [`tree_walk`]).
 //! - JointInstance.Active (WeldConstraint, AnimationConstraint and RigidConstraint.Active alike): whether the joint is an edge of its
 //!   assembly's tree ([`assembly_tree`]): a joint between two anchored parts, between two assemblies, or one a tree leaves out (a
@@ -168,7 +168,8 @@ struct Tree {
 /// eight parts, cycles welded in every order, the root picked by size or RootPriority, other parts made bigger, and through
 /// JointInstance.Active): the Weld kinds before RigidConstraint, WeldConstraint, Motor, Motor6D and AnimationConstraint (as several
 /// anchored parts' union takes them: joints.rs claims), then the joints touching the better ranked part first (the root's own ranking, joints.rs part_rank), then the
-/// newer first. Each part then hangs from the part its tree joint holds it to.
+/// later made first. Creation and listing order can differ (Studio 0.747 part_walks: in the preassembled square sq3, AX is
+/// made after BX but listed before it and the tree keeps AX. In tri4 the root lists HA then HB and visits B then A).
 fn assembly_tree(state: &State, reflection: &Reflection, lists: &FxHashMap<InstanceId, Vec<joints::JointEntry>>, root: InstanceId) -> Tree {
     let parts: Vec<InstanceId> = lists.keys().copied().collect();
     let place: FxHashMap<InstanceId, usize> = parts.iter().enumerate().map(|(index, &part)| (part, index)).collect();
@@ -189,7 +190,8 @@ fn assembly_tree(state: &State, reflection: &Reflection, lists: &FxHashMap<Insta
             }
         }
     }
-    edges.sort_by(|a, b| a.0.rank.cmp(&b.0.rank).then_with(|| better(&ranks[b.3], &ranks[a.3])).then(b.0.stamp.cmp(&a.0.stamp)));
+    let made = |entry: &joints::JointEntry| state.dom.at(entry.joint).serial;
+    edges.sort_by(|a, b| a.0.rank.cmp(&b.0.rank).then_with(|| better(&ranks[b.3], &ranks[a.3])).then_with(|| made(b.0).cmp(&made(a.0))));
     let mut parent: Vec<usize> = (0..parts.len()).collect();
     fn find(parent: &mut [usize], mut at: usize) -> usize {
         while parent[at] != at {
@@ -210,7 +212,7 @@ fn assembly_tree(state: &State, reflection: &Reflection, lists: &FxHashMap<Insta
         adjacency.entry(parts[a]).or_default().push((entry.stamp, parts[b]));
         adjacency.entry(parts[b]).or_default().push((entry.stamp, parts[a]));
     }
-    // (rooted: each part's children, the newest joint's first)
+    // (rooted: each part's children, the last listed joint's first)
     let mut children: FxHashMap<InstanceId, Vec<(u64, InstanceId)>> = FxHashMap::default();
     let mut seen: FxHashSet<InstanceId> = FxHashSet::default();
     seen.insert(root);
@@ -229,7 +231,7 @@ fn assembly_tree(state: &State, reflection: &Reflection, lists: &FxHashMap<Insta
     Tree { children, edges: tree_edges }
 }
 
-/// A tree's parts from its root, each before its children (the newest joint's child first).
+/// A tree's parts from its root, each before its children (the last listed joint's child first).
 fn tree_walk(tree: &Tree, root: InstanceId) -> Vec<InstanceId> {
     let mut found = Vec::new();
     let mut stack = vec![root];

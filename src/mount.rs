@@ -103,6 +103,7 @@ impl Mounting {
         {
             project::mount_http(engine, http, engine.options.http_enabled);
         }
+        crate::world::terrain::mount(engine)?;
         self.phase(engine, "studio hierarchy");
         if let Ok(path) = std::env::var("R_INTERFACE_ENGINE_DUMP") {
             let state = engine.state.borrow();

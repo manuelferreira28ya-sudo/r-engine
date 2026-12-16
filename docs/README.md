@@ -5,6 +5,8 @@ Reference guides for building, running, embedding, and verifying `r-engine`. For
 | Guide | Covers |
 |---|---|
 | [building.md](building.md) | Release binaries, supported platforms, state paths, source builds, Cargo features, mimalloc, and updating Luau |
+| [studio-tests.md](studio-tests.md) | TestService on a server and multiple clients, filters, failure handling and offline receipt tests |
+| [terrain.md](terrain.md) | Saved terrain, voxel channels, regional copies, replication, navigation, queries, collisions and water |
 | [cli.md](cli.md) | `r-engine run`, `r-engine record`, `r-engine serve`, harnesses and `Context`, engine flags, watchdogs, 3D recordings, animation, profiling, profile viewer, what-if comparisons, and env vars |
 | [sound.md](sound.md) | Mixing a recording's sound log: groups, copies, the listener, attenuation, panning and pitch, with each rule's source |
 | [api.md](api.md) | Embedding `r_engine` in Rust, custom `Layer`/`Extension` hooks, bundles, model plans, and Cargo git dependencies |

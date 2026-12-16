@@ -360,11 +360,174 @@ fn a_collection_follows_its_members_at_deferred_points() {
     );
 }
 
-/// The members that leave a collection in one job leave its ordered list together, and the others stay in the order they
-/// joined in: what a Destroy's OnRemoved calls show. And a subtree of 10,000 members moved out of the root costs its
-/// size (each leaver once went through the whole list: 50 million entries).
+/// The two sides of the listener order in collection_changed and collection_moves (Studio 0.747, Deferred).
+/// Check the order on a property write made before the first membership update as well as a later write.
 #[test]
-fn a_collections_members_leave_in_one_pass_and_the_rest_keep_their_order() {
+fn collection_changed_runs_in_the_members_changed_chain() {
+    let source = r#"
+        local Root = Instance.new("Folder", workspace)
+        local A = Instance.new("Folder", Root)
+        A:AddTag("T")
+        local H = game:GetService("CollectionService"):CreateCollection(".T", Root)
+        local Log = {}
+        local function note(S) table.insert(Log, S) end
+        local function flush()
+            task.wait()
+            print(table.concat(Log, " "))
+            table.clear(Log)
+        end
+        H.OnChanged = function(I, Key) assert(I == A) note("H." .. Key) end
+        A.Changed:Connect(function(Key) note("A." .. Key) end)
+        A.Name = "a"
+        flush()
+        H.OnAdded = function() note("+") end
+        H.OnRemoved = function() note("-") end
+        A.Name = "b"
+        A.Parent = nil
+        flush()
+        A.Parent = Root
+        A.Name = "c"
+        A.Parent = nil
+        A.Parent = Root
+        flush()
+        A:RemoveTag("T")
+        A:AddTag("T")
+        A.Changed:Once(function() note("once") end)
+        A.Name = "d"
+        A.Name = "e"
+        flush()
+        A.Name = "f"
+        H:Destroy()
+        note("now")
+        A.Name = "g"
+        flush()
+    "#;
+    for options in [play(), server()] {
+        assert_eq!(printed(options, source, 0.5), [
+            "A.Name H.Name",
+            "A.Name - A.Parent",
+            "+ H.Parent A.Parent H.Name A.Name A.Parent H.Parent A.Parent",
+            "once H.Name A.Name H.Name A.Name",
+            "now A.Name - A.Name",
+        ]);
+    }
+}
+
+/// Studio 0.750.0.7502041 server Play, Deferred. A pending join hears a write after callback assignment
+/// or AddTag. Destroy during the first subtree addition prevents every later addition and removal.
+#[test]
+fn collection_pending_writes_and_destroy_during_a_subtree_join() {
+    let source = r#"
+        local CS = game:GetService("CollectionService")
+        local Root = Instance.new("Folder", workspace)
+        local H = CS:CreateCollection(".T", Root)
+        local A = Instance.new("Folder")
+        local Log = {}
+        local function note(S) table.insert(Log, S) end
+        H.OnAdded = function(I) note("+" .. I.Name) end
+        H.OnRemoved = function(I) note("-" .. I.Name) end
+        A:AddTag("T")
+        A.Parent = Root
+        H.OnChanged = function(I, Key) note(I.Name .. Key) end
+        A.Name = "A"
+        task.wait()
+        A:RemoveTag("T")
+        task.wait()
+        A:AddTag("T")
+        A.Name = "B"
+        task.wait()
+        H:Destroy()
+        task.wait()
+        print(table.concat(Log, " "))
+        table.clear(Log)
+        local Box = Instance.new("Folder")
+        for Index = 1, 3 do
+            local Child = Instance.new("Folder", Box)
+            Child.Name = "f" .. Index
+            Child:AddTag("T")
+        end
+        local K = CS:CreateCollection(".T", Root)
+        K.OnAdded = function(I)
+            note("+" .. I.Name)
+            if I.Name == "f1" then K:Destroy() end
+        end
+        K.OnRemoved = function(I) note("-" .. I.Name) end
+        task.wait()
+        Box.Parent = Root
+        task.wait()
+        task.wait()
+        print(table.concat(Log, " "))
+    "#;
+    for options in [play(), server()] {
+        assert_eq!(printed(options, source, 0.5), ["+A AName -A +B BName -B", "+B +f1 -B -f1"]);
+    }
+}
+
+/// Studio 0.751.0.7511587, server Play: a tagged IntValue's OnChanged delivered 32 and no Name.
+/// A pending write was suppressed when the handle was destroyed, leaving only OnRemoved.
+#[test]
+fn collection_changed_preserves_the_value_and_stops_at_destroy() {
+    let source = r#"
+        local Root = Instance.new("Folder", workspace)
+        local A = Instance.new("IntValue", Root)
+        local H = game:GetService("CollectionService"):CreateCollection("IntValue", Root)
+        H.OnChanged = function(I, Value) print(I.Name, typeof(Value), Value) end
+        H.OnRemoved = function(I) print("removed", I.Name) end
+        task.wait()
+        A.Name = "score"
+        A.Value = 32
+        A.Value = 7
+        task.wait()
+        A.Value = 33
+        H:Destroy()
+        task.wait()
+        A.Value = 34
+        task.wait()
+    "#;
+    for options in [play(), server()] {
+        assert_eq!(printed(options, source, 0.5), ["score number 32", "score number 7", "removed score"]);
+    }
+}
+
+/// Studio 0.751.0.7511587 server Play: A and C left in either order, E and F took those positions.
+#[test]
+fn collection_destroy_walks_reused_slots_in_order() {
+    let source = r#"
+        local CS = game:GetService("CollectionService")
+        for _, First in {"A", "C"} do
+            local Root = Instance.new("Folder", workspace)
+            local function add(Name)
+                local I = Instance.new("Folder")
+                I.Name = Name
+                I.Parent = Root
+            end
+            for _, Name in {"A", "B", "C", "D"} do add(Name) end
+            local H = CS:CreateCollection("Folder", Root)
+            local Log = {}
+            H.OnRemoved = function(I) table.insert(Log, I.Name) end
+            task.wait()
+            Root[First].Parent = nil
+            Root[if First == "A" then "C" else "A"].Parent = nil
+            task.wait()
+            table.insert(Log, "-")
+            add("E")
+            add("F")
+            task.wait()
+            H:Destroy()
+            task.wait()
+            print(table.concat(Log))
+            Root:Destroy()
+        end
+    "#;
+    for options in [play(), server()] {
+        assert_eq!(printed(options, source, 0.5), ["AC-EBFD", "CA-EBFD"]);
+    }
+}
+
+/// Studio 0.751.0.7511587 server Play: the returning middle subtree filled the slots it had vacated.
+/// A subtree of 10,000 members should not scan the whole list for each leaver (previously 50 million entries).
+#[test]
+fn a_collection_reuses_member_slots_when_a_subtree_returns() {
     let source = "local CS = game:GetService('CollectionService')\n\
          local Root = Instance.new('Folder') Root.Parent = workspace\n\
          local Boxes = {}\n\
@@ -391,7 +554,7 @@ fn a_collections_members_leave_in_one_pass_and_the_rest_keep_their_order() {
          print(table.concat(Log, ' '))";
     let source = source.replace("Root.P1:", "Boxes[1].P1:");
     let lines = printed(play(), &source, 1.0);
-    assert_eq!(lines, ["moved out 6", "P2 P5 P8 6", "back 9", "P1 8", "P4 P7 P3 P6 P9 P2 P5 P8"]);
+    assert_eq!(lines, ["moved out 6", "P2 P5 P8 6", "back 9", "P1 8", "P4 P7 P2 P5 P8 P3 P6 P9"]);
 
     let wide = "local CS = game:GetService('CollectionService')\n\
          local Root = Instance.new('Folder') Root.Parent = workspace\n\

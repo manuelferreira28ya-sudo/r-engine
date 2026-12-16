@@ -108,7 +108,7 @@ fn an_unemulated_method_answers_a_value_of_its_type() {
 	Is("UDim2 {0, 0}, {0, 0}", Instance.new("UIDragDetector"):GetReferencePosition())
 	Is("CFrame 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", game:GetService("VRService"):GetUserCFrame(Enum.UserCFrame.Head))
 	assert(Instance.new("AudioRecorder"):GetTemporaryContent().SourceType == Enum.ContentSourceType.None)
-	-- a class a script can make: new, named as it, without a parent; each call's own
+	-- A copied region is emulated. Each call returns an independent snapshot.
 	local Region = Region3int16.new(Vector3int16.new(), Vector3int16.new(1, 1, 1))
 	local First, Second = Terrain:CopyRegion(Region), Terrain:CopyRegion(Region)
 	assert(First.ClassName == "TerrainRegion" and First.Name == "TerrainRegion" and First.Parent == nil and First ~= Second)
@@ -139,9 +139,10 @@ end
     let counts: std::collections::HashMap<&str, u64> =
         summary["unemulated"].as_array().unwrap().iter().map(|entry| (entry["member"].as_str().unwrap(), entry["count"].as_u64().unwrap())).collect();
     // (GetScrollVelocity answers: lua/services.luau)
-    assert_eq!(counts.len(), 17, "{summary}");
+    assert_eq!(counts.len(), 16, "{summary}");
     assert!(!counts.contains_key("ScrollingFrame.GetScrollVelocity"), "{summary}");
-    assert_eq!((counts["AudioAnalyzer.GetSpectrum"], counts["DragDetector.AddConstraintFunction"], counts["Terrain.CopyRegion"]), (3, 2, 2));
+    assert!(!counts.contains_key("Terrain.CopyRegion"), "{summary}");
+    assert_eq!((counts["AudioAnalyzer.GetSpectrum"], counts["DragDetector.AddConstraintFunction"]), (3, 2));
     assert_eq!(counts["AssetService.CreateTextureAsync"], 1);
 }
 

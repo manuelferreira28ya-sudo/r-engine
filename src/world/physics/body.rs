@@ -78,6 +78,8 @@ impl Assembly {
 
 pub(super) enum FloorGeometry {
     Collider,
+    /// Terrain's material belongs to the individual surface rather than to the whole instance.
+    Terrain(crate::reflection::EnumItemId),
     /// One member represents the whole part for rays, including all of its sharp hulls.
     Mesh(Box<MeshFloor>),
     OtherMeshPiece,
@@ -126,6 +128,13 @@ pub struct Collider {
 }
 
 impl Collider {
+    pub(super) fn floor_material(&self, state: &crate::State, name: crate::NameId) -> Option<crate::reflection::EnumItemId> {
+        match self.floor_geometry {
+            FloorGeometry::Terrain(material) => Some(material),
+            _ => state.dom.raw_get(self.part, name).and_then(crate::value::Value::as_enum),
+        }
+    }
+
     pub fn allows(&self, other: &Self) -> bool {
         // An unregistered group has id -1. PhysicsService and WorldRoot queries allow such a pair.
         self.group == 0 || other.group == 0 || self.mask & other.group != 0 && other.mask & self.group != 0

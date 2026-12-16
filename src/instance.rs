@@ -504,6 +504,17 @@ fn fire_costing_from(
     }
     let last = handlers.len().saturating_sub(1);
     for (index, handler) in handlers.into_iter().enumerate() {
+        // A CollectionHandle listens in this same chain. Snapshot the event in its position, but let the
+        // collection check membership at delivery, after any earlier moves or writes (collection_moves).
+        if kind == SignalKind::Changed
+            && state.collection.handles.has_live()
+            && let Handler::Connection(connection) = &handler
+            && let Some(value) = args.first()
+            && let Some((target, values)) = state.collection.handles.changed_job(*connection, value)
+        {
+            state.sched.defer_handler_from(target, values, 0.0, signal, sender_vm);
+            continue;
+        }
         let (target, thread_price) = match handler {
             // a thread parked in the signal's Wait resumes at a client's measured price, whatever the signal (cost.rs RESUMED_SIGNAL_WAIT)
             Handler::Thread(thread) => {
@@ -743,8 +754,8 @@ fn notify_changed_hooks(state: &mut State, reflection: &Reflection, hooks: &Hook
         crate::scheduler::child_named(state, parent, id);
     }
     // (CreateCollection's collections: services/collections.rs)
-    if state.collection.handles.has_live() {
-        super::services::collections::property_changed(state, reflection, id, name);
+    if name != K::Parent as NameId && state.collection.handles.has_live() {
+        super::services::collections::property_changed(state, id, name);
     }
     // Rigid assemblies: a part's CFrame moves its assembly, a joint's change settles it
     if state.joints.has_property_work(name) {
@@ -1525,6 +1536,9 @@ fn reparent(
     }
     let id_class = state.dom.at(id).class;
     let is_any_tool = reflection.class(id_class).flags & crate::reflection::class_flags::TOOL != 0;
+    if state.collection.handles.has_live() {
+        super::services::collections::moved(state, reflection, id, &old_chain, &new_chain);
+    }
     notify_changed_hooks(state, reflection, hooks, id, K::Parent as NameId, None);
     if let Some(old) = old_parent {
         if is_any_tool {
@@ -1704,6 +1718,7 @@ pub fn clone_instance_mapped(state: &mut State, reflection: &Reflection, root: I
         }
     }
     crate::meshes_collision::cloned(state, &map);
+    crate::world::terrain::regions::cloned(state, &map);
     Some((result, map))
 }
 

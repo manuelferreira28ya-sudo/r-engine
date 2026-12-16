@@ -681,36 +681,6 @@
 			"why": "a Motor6D's C0 * Transform composed in float: the client's turn reads a step lower (0.87758255 where r-engine's is 0.87758261); the Transform's arithmetic, not CurrentAngle"
 		}
 	],
-	"part_walks": [
-		{
-			"line": "sq3 model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "chord-a model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "chord-b model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "chord-c model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "chord-d model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "chord-e model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		},
-		{
-			"line": "ring-b model H ",
-			"why": "a model taken into the Workspace whole: a client adds its joints to their parts' lists in an order of its own (a weld under a part made later before one under an earlier part); r-engine follows the order measured through UnjoinFromOutsiders, so a cycle's tree keeps another joint"
-		}
-	],
 	"part_world": [
 		{
 			"line": "torque A ",
@@ -929,20 +899,6 @@
 		{
 			"line": "string-info [",
 			"why": "a string for TweenService:Create's TweenInfo gives a client's tween a style and direction that are no enum item (reading them raises `Invalid value for enum EasingStyle`, tostring leaves them empty) and \" \" a Time of 1; r-engine's is Linear, In and the string's number or 0, so the tween completes at once as there"
-		}
-	],
-	"collection_moves": [
-		{
-			"line": "in, write, out, in OnAdded(A2) OnChanged(A2,Parent) A2.Changed(Parent) OnChanged(A2,Name) A2.Changed(Name) A2.Changed(Parent) OnChanged(A2,Parent) A2.Changed(Parent)",
-			"why": "a client delivers OnChanged through a connection the collection makes to the member's Changed as it comes below the root, so it runs before the handlers connected earlier (Roblox's newest-first order); r-engine's OnChanged follows the change's own handlers (services/collections.rs)"
-		},
-		{
-			"line": "tag off and on, write OnChanged(A3,Name) A3.Changed(Name)",
-			"why": "a client delivers OnChanged through a connection the collection makes to the member's Changed as it comes below the root, so it runs before the handlers connected earlier (Roblox's newest-first order); r-engine's OnChanged follows the change's own handlers (services/collections.rs)"
-		},
-		{
-			"line": "destroy now OnRemoved(A3) OnRemoved(O)",
-			"why": "the order of Destroy's OnRemoved calls is the client's own (neither the order the members joined nor tree order); r-engine calls them in the order they joined"
 		}
 	],
 	"user_values": [

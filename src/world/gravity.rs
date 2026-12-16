@@ -793,6 +793,10 @@ pub(super) fn physical_properties(state: &State, setup: &Setup, part: InstanceId
         return [custom.density(), custom.friction(), custom.elasticity(), custom.friction_weight(), custom.elasticity_weight(), custom.acoustic_absorption()];
     }
     let item = setup.material.and_then(|name| state.dom.raw_get(part, name)).and_then(Value::as_enum);
+    material_properties(setup, item)
+}
+
+pub(super) fn material_properties(setup: &Setup, item: Option<EnumItemId>) -> [f32; 6] {
     item.and_then(|id| setup.materials.get(&id).copied()).unwrap_or(crate::derived::MATERIAL_PHYSICAL_PROPERTIES[0].1)
 }
 

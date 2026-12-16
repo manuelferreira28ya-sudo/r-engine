@@ -1,22 +1,24 @@
-//! Terrain voxels (R_ENGINE_TERRAIN_VOXELS): the Workspace's Terrain as a sparse grid of 4-stud cells, each a material and an
-//! occupancy, written by `FillBlock`, `FillBall`, `FillWedge`, `FillRegion`, `WriteVoxels` and an explosion's crater, read by
-//! `ReadVoxels` and counted by `CountCells`. Nothing collides with it yet: the cells are data only.
+//! Terrain voxels (R_ENGINE_TERRAIN_VOXELS): the Workspace's Terrain as a sparse grid of 4-stud cells.
+//! The grid is shared by the fills, voxel and channel methods, Clear, ReplaceMaterial, explosions and spatial queries.
 //!
-//! Every rule below was fitted to Studio 0.749's cells, read back one by one with ReadVoxels (tools/physics/scenarios/terrain/
+//! The original fills were fitted to Studio 0.749's cells, read back one by one with ReadVoxels (tools/physics/scenarios/terrain/
 //! voxels-fillblock, -fillball, -crater, -fillwedge and -edges): in float32 arithmetic, the fills and the crater give 52,626 of
 //! the 52,632 cells those dumps hold exactly.
 //!
-//! - **A cell** holds a material and an occupancy byte `b` (0 to 255). ReadVoxels reads `(b + 1) / 256`, and a cell with `b`
-//!   0 is empty: Air at 0 (measured: every occupancy Studio returned is k/256 with k = 0 or 2 to 256).
+//! - **A cell** holds a material and an occupancy byte `b` (0 to 255). ReadVoxels reads `(b + 1) / 256` for a non-Air
+//!   cell and 0 for Air. Studio 0.751.0.7511587 also returns 1/256 for tiny positive writes. Channel reads divide
+//!   `min(b + 1, 255)` by 255. A partially solid cell can hold a second, water occupancy (see channels.rs).
 //! - **A fill's occupancy** at a cell is a float `v` of the cell's centre, stored as `round(v · 255)` (0.25 reads 65/256, 0.5
-//!   reads 129/256); WriteVoxels stores `floor(v · 255)` (0.5 reads 0.5, 0.333 reads 85/256).
+//!   reads 129/256). WriteVoxels rounds to 1/256 units (0.5 reads 0.5, 0.333 reads 85/256).
 //!   - FillBlock: in the block's own axes, the least of the three overlaps of the cell's span `[p − 2, p + 2]` with the block's
 //!     `[−h, h]`, over 4 (rotated blocks included: yaw45, tilted).
 //!   - FillBall: `(r − d) / 4 + 0.5`, d the distance from the ball's centre to the cell's.
+//!   - FillCylinder: local Y axis. Cell centres on both caps qualify. The side falls off over the last 4 studs
+//!     inside the radius (Studio 0.751.0.7511587, heights 1 to 17, both a grid corner and an offset of 2).
 //!   - FillWedge: the overlap along the wedge's X, and up its Y a staircase: the cell filled from its bottom up to the slope's
 //!     height at the cell's low Z (`((p.z − 2) · h.y / h.z − (p.y − 2)) / 4`), for a cell whose centre lies within 2 studs of
 //!     the wedge's Y and Z extents; past that, nothing. The wedge's full face is at +Z, its slope falls toward −Z.
-//!   - FillRegion: whole cells.
+//!   - FillRegion: overwrites whole cells, even when replacing a solid with water.
 //! - **A fill meets what a cell holds:** the same material keeps the larger byte; Water never replaces another material; any
 //!   other material replaces the cell when its byte is at least the cell's, else leaves it. Air leaves `min(b, 255 − air)`.
 //! - **A crater** (an Explosion with ExplosionType Craters and BlastPressure above 0: world/physics/events.rs) is FillBall(Air)
@@ -30,11 +32,11 @@
 //! tie that Studio's float order breaks the other way; and CountCells after voxels-edges' writes, where Studio counts 282 and
 //! the cells read back hold 261 non-empty ones (r-engine counts those).
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Affine3A, IVec3, Vec3};
 use mlua::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{camera, cframe_arg, vector_arg};
 use crate::{
@@ -43,6 +45,13 @@ use crate::{
     lua::{Args, Flow, none, raise, values},
     services::MethodFn,
 };
+
+mod channels;
+pub(crate) mod regions;
+mod replication;
+mod saved;
+pub(crate) use replication::Patch;
+pub(crate) use saved::mount;
 
 /// R_ENGINE_TERRAIN_VOXELS=0: Terrain holds no voxels, as before: its Fill*, ReadVoxels and WriteVoxels are not emulated, CountCells
 /// returns 0 and an explosion's crater cuts nothing.
@@ -63,14 +72,31 @@ const AIR: u8 = 0;
 const WATER: u8 = 1;
 const GRASS: u8 = 2;
 
+/// Enum.Material name for spatial queries. Material IDs are local to the voxel store.
+pub(super) fn material_enum(id: u8) -> &'static str {
+    MATERIALS.get(usize::from(id)).copied().unwrap_or("Air")
+}
+
 /// The most cells ReadVoxels and WriteVoxels take (measured: a region of 162³ cells, just past 2²², raises "Region is too large")
 const MOST_READ: i64 = 1 << 22;
+
+/// Thin regions can require millions of nested Lua tables despite fitting the cell count.
+/// Each returned array has its root, X planes and X * Y rows. This limit is local to the runner.
+fn read_guard(count: IVec3, arrays: usize) -> Result<(), Flow> {
+    let rows = 1 + i64::from(count.x) * (1 + i64::from(count.y));
+    if rows.saturating_mul(arrays as i64) > 1 << 20 { return raise("Region is too large"); }
+    Ok(())
+}
 
 /// The most cells a fill walks: past it a fill raises "Region is too large" (not measured: a guard against filling the
 /// memory; 2²⁶ cells is a 4096 × 256 × 4096-stud block)
 const MOST_FILLED: i64 = 1 << 26;
 
-/// One cell: a material (an index of [`MATERIALS`]) and its occupancy byte (0: empty, and Air)
+/// Local allocation guard. A single layer or a line of cells can occupy far more chunks than
+/// the same number in a cube. Allow a full dense fill and room for partially covered edge chunks.
+const MOST_CHUNKS: i64 = 2 * MOST_FILLED / CHUNK_CELLS as i64;
+
+/// One cell: a material (an index of [`MATERIALS`]) and its occupancy byte. Air distinguishes empty from 1/256.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub material: u8,
@@ -80,28 +106,59 @@ pub struct Cell {
 impl Cell {
     const EMPTY: Cell = Cell { material: AIR, occupancy: 0 };
 
+    pub(crate) fn is_water(self) -> bool { self.material == WATER }
+
     /// The occupancy ReadVoxels returns: `(b + 1) / 256`, 0 for an empty cell
     pub fn read(self) -> f64 {
-        if self.occupancy == 0 { 0.0 } else { (f64::from(self.occupancy) + 1.0) / 256.0 }
+        if self.material == AIR { 0.0 } else { (f64::from(self.occupancy) + 1.0) / 256.0 }
+    }
+
+    fn channel_byte(self) -> u8 {
+        if self.material == AIR { 0 } else { self.occupancy.saturating_add(1) }
+    }
+
+    fn from_channel(material: u8, byte: u8) -> Cell {
+        if material == AIR || byte == 0 {
+            Cell::EMPTY
+        } else {
+            Cell { material, occupancy: if byte == 255 { 255 } else { byte - 1 } }
+        }
     }
 }
 
 /// Cells along a chunk's side
-const CHUNK: i32 = 16;
+pub(super) const CHUNK: i32 = 16;
 const CHUNK_CELLS: usize = (CHUNK * CHUNK * CHUNK) as usize;
 
+#[derive(Clone)]
 struct Chunk {
     cells: Box<[Cell; CHUNK_CELLS]>,
+    /// Only allocated for chunks with water in partially solid cells. Pure water uses `cells`.
+    mixed: Option<Box<[u8; CHUNK_CELLS]>>,
     /// Its non-empty cells
     filled: u32,
+    wet: u32,
+}
+
+impl Chunk {
+    fn empty() -> Self {
+        Self { cells: Box::new([Cell::EMPTY; CHUNK_CELLS]), mixed: None, filled: 0, wet: 0 }
+    }
 }
 
 /// The Terrain's cells, in chunks of 16³ made when a cell in one is first filled
 #[derive(Default)]
 pub struct Voxels {
-    chunks: FxHashMap<IVec3, Chunk>,
+    chunks: FxHashMap<IVec3, Arc<Chunk>>,
+    outbox: Option<Box<replication::Outbox>>,
     /// Non-empty cells in all chunks
     filled: u64,
+    wet: u64,
+    /// Invalidate cached surfaces even when a write changes only the material or occupancy.
+    revision: u64,
+    cleared: bool,
+    changed_solids: bool,
+    edits: FxHashSet<IVec3>,
 }
 
 fn split(cell: IVec3) -> (IVec3, usize) {
@@ -116,16 +173,63 @@ impl Voxels {
         self.chunks.get(&chunk).map_or(Cell::EMPTY, |chunk| chunk.cells[at])
     }
 
+    /// Water occupancy, including water in a partially solid cell.
+    pub(super) fn liquid(&self, cell: IVec3) -> u8 {
+        let (key, at) = split(cell);
+        let Some(chunk) = self.chunks.get(&key) else { return 0 };
+        let value = chunk.cells[at];
+        if value.material == WATER { value.channel_byte() } else { chunk.mixed.as_ref().map_or(0, |bytes| bytes[at]) }
+    }
+
+    pub(super) fn has_water(&self) -> bool { self.wet != 0 }
+
+    /// The original fill path uses byte zero to erase a cell. Explicit channel writes also represent 1/256
+    /// and go through set_channels with Air as their empty marker.
     pub fn set(&mut self, cell: IVec3, value: Cell) {
-        let value = if value.occupancy == 0 { Cell::EMPTY } else { value };
+        self.set_channels(cell, if value.occupancy == 0 { Cell::EMPTY } else { value }, 0);
+    }
+
+    /// Keep the solid visible to ReadVoxels until it disappears. A full solid displaces all water.
+    fn set_channels(&mut self, cell: IVec3, value: Cell, liquid: u8) {
+        let (value, mixed) = if value.material == AIR {
+            (Cell::from_channel(WATER, liquid), 0)
+        } else if value.occupancy == 255 || value.material == WATER {
+            (value, 0)
+        } else {
+            (value, liquid)
+        };
         let (key, at) = split(cell);
         let chunk = match self.chunks.get_mut(&key) {
             Some(chunk) => chunk,
             None if value == Cell::EMPTY => return,
-            None => self.chunks.entry(key).or_insert_with(|| Chunk { cells: Box::new([Cell::EMPTY; CHUNK_CELLS]), filled: 0 }),
+            None => self.chunks.entry(key).or_insert_with(|| Arc::new(Chunk::empty())),
         };
-        let was = chunk.cells[at].occupancy != 0;
-        let is = value.occupancy != 0;
+        if chunk.cells[at] == value && chunk.mixed.as_ref().map_or(0, |bytes| bytes[at]) == mixed {
+            return;
+        }
+        if let Some(outbox) = self.outbox.as_mut() {
+            outbox.set(key, at);
+        }
+        let chunk = Arc::make_mut(chunk);
+        let before = chunk.cells[at];
+        self.changed_solids |= before != value && (before.material > WATER || value.material > WATER);
+        let wet = value.material == WATER || mixed != 0;
+        if wet != (chunk.cells[at].material == WATER || chunk.mixed.as_ref().is_some_and(|bytes| bytes[at] != 0)) {
+            if wet {
+                self.wet += 1;
+                chunk.wet += 1;
+            } else {
+                self.wet -= 1;
+                chunk.wet -= 1;
+            }
+        }
+        if mixed != 0 || chunk.mixed.is_some() {
+            chunk.mixed.get_or_insert_with(|| Box::new([0; CHUNK_CELLS]))[at] = mixed;
+        }
+        self.revision = self.revision.saturating_add(1);
+        self.edits.insert(key);
+        let was = chunk.cells[at].material != AIR;
+        let is = value.material != AIR;
         chunk.cells[at] = value;
         if was != is {
             if is {
@@ -146,9 +250,60 @@ impl Voxels {
         self.filled
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Path requests take a snapshot at the call. A pending edit can leave the interior cells
+    /// out of step with the published faces until simulation. Distant edits cannot matter.
+    pub(crate) fn edits_near(&self, lo: Vec3, hi: Vec3) -> bool {
+        if self.cleared { return true; }
+        let span = CHUNK as f32 * 4.0;
+        self.edits.iter().any(|key| {
+            let origin = key.as_vec3() * span;
+            (origin - 4.0).cmple(hi).all() && (origin + span + 4.0).cmpge(lo).all()
+        })
+    }
+
+    /// Only exposed cells can have a partial surface. The interior of a solid cannot become
+    /// open space merely because a write quantized its occupancy a little below full.
+    pub(crate) fn enclosed_solid(&self, at: IVec3) -> bool {
+        self.get(at).material > WATER && [IVec3::X, IVec3::Y, IVec3::Z].into_iter().all(|d| {
+            self.get(at - d).material > WATER && self.get(at + d).material > WATER
+        })
+    }
+
+    /// The physics world's pending edits. Removed chunks are included so their old surfaces can be discarded.
+    /// A clear supersedes earlier edits, but edits made after it are still returned.
+    pub(super) fn take_edits(&mut self) -> (bool, FxHashSet<IVec3>) {
+        (std::mem::take(&mut self.cleared), std::mem::take(&mut self.edits))
+    }
+
+    pub(super) fn take_solid_changes(&mut self) -> bool {
+        std::mem::take(&mut self.changed_solids)
+    }
+
+    pub(super) fn has_chunk(&self, key: IVec3) -> bool {
+        self.chunks.contains_key(&key)
+    }
+
+    /// Terrain:Clear removes all voxel data, leaving the Terrain instance and its settings in place.
+    /// https://create.roblox.com/docs/reference/engine/classes/Terrain#Clear
+    fn clear(&mut self) {
+        if let Some(outbox) = self.outbox.as_mut() {
+            outbox.clear();
+        }
+        self.chunks.clear();
+        self.filled = 0;
+        self.wet = 0;
+        self.edits.clear();
+        self.cleared = true;
+        self.revision = self.revision.saturating_add(1);
+    }
+
     /// Fills every cell from `lo` to `hi` (both included) with `fill` at the occupancy `occupancy` gives the cell's centre.
     /// Air and a crater only empty cells, so they walk the chunks that hold some within the range, and no other cell.
-    fn fill(&mut self, lo: IVec3, hi: IVec3, fill: Fill, occupancy: impl Fn(Vec3) -> f32) {
+    fn fill(&mut self, lo: IVec3, hi: IVec3, fill: Fill, occupancy: impl Fn(Vec3) -> u8) {
         if matches!(fill, Fill::Air | Fill::Crater) {
             let (first, last) = (split(lo).0, split(hi).0);
             let mut held: Vec<IVec3> =
@@ -164,17 +319,31 @@ impl Voxels {
         self.fill_cells_of(lo, hi, fill, &occupancy);
     }
 
-    fn fill_cells_of(&mut self, lo: IVec3, hi: IVec3, fill: Fill, occupancy: &impl Fn(Vec3) -> f32) {
+    fn fill_cells_of(&mut self, lo: IVec3, hi: IVec3, fill: Fill, occupancy: &impl Fn(Vec3) -> u8) {
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     let cell = IVec3::new(x, y, z);
-                    let byte = fill_byte(occupancy(centre(cell)));
+                    let byte = occupancy(centre(cell));
                     if byte == 0 {
                         continue;
                     }
                     let old = self.get(cell);
                     let new = merge(old, fill, byte);
+                    if old.material > WATER && old.occupancy < 255 {
+                        let liquid = self.liquid(cell);
+                        if liquid != 0 || matches!(fill, Fill::Material(WATER)) {
+                            // A mixed cell can lose its solid without losing the water (a crater), or both (Air).
+                            // Studio 0.751 FillBlock(Water) over partial Rock retains Rock and adds a liquid channel.
+                            let remaining = match fill {
+                                Fill::Air => liquid.min(if byte == 255 { 0 } else { (255 - byte) + 1 }),
+                                Fill::Material(WATER) => liquid.max(byte.saturating_add(1)),
+                                _ => liquid,
+                            };
+                            self.set_channels(cell, new, remaining);
+                            continue;
+                        }
+                    }
                     if new != old {
                         self.set(cell, new);
                     }
@@ -187,7 +356,7 @@ impl Voxels {
         let (lo, hi) = oriented_cells(frame, size * 0.5);
         let axes = axes(frame);
         let position = Vec3::from(frame.translation);
-        self.fill(lo, hi, Fill::of(material), |c| block_occupancy(local(c, position, &axes), size));
+        self.fill(lo, hi, Fill::of(material), |c| fill_byte(block_occupancy(local(c, position, &axes), size)));
     }
 
     pub fn fill_ball(&mut self, centre: Vec3, radius: f32, material: u8) {
@@ -196,14 +365,35 @@ impl Voxels {
 
     fn ball(&mut self, centre: Vec3, radius: f32, fill: Fill) {
         let (lo, hi) = cells_between(centre - Vec3::splat(radius), centre + Vec3::splat(radius));
-        self.fill(lo, hi, fill, |c| ball_occupancy(c, centre, radius));
+        self.fill(lo, hi, fill, |c| fill_byte(ball_occupancy(c, centre, radius)));
+    }
+
+    fn fill_cylinder(&mut self, frame: &Affine3A, height: f32, radius: f32, material: u8) -> Result<(), Flow> {
+        extents(Vec3::new(radius, height, radius))?;
+        if !frame.is_finite() {
+            return raise("Region is too large");
+        }
+        let half = height * 0.5;
+        let (lo, hi) = oriented_cells(frame, Vec3::new(radius, half, radius));
+        fill_guard(lo, hi)?;
+        let axes = axes(frame);
+        let position = Vec3::from(frame.translation);
+        self.fill(lo, hi, Fill::of(material), |c| {
+            let [x, y, z] = local(c, position, &axes);
+            if y.abs() > half {
+                return 0;
+            }
+            // A cell on the axis at radii 0.1, 0.5, 1, 1.3, 2 and 3.8 read 7, 32, 64, 83, 128 and 243 over 256.
+            ((radius - (x * x + z * z).sqrt()) * (255.0 / CELL)) as u8
+        });
+        Ok(())
     }
 
     pub fn fill_wedge(&mut self, frame: &Affine3A, size: Vec3, material: u8) {
         let (lo, hi) = oriented_cells(frame, size * 0.5);
         let axes = axes(frame);
         let position = Vec3::from(frame.translation);
-        self.fill(lo, hi, Fill::of(material), |c| wedge_occupancy(local(c, position, &axes), size));
+        self.fill(lo, hi, Fill::of(material), |c| fill_byte(wedge_occupancy(local(c, position, &axes), size)));
     }
 
     /// An explosion's crater: FillBall(Air) that leaves Water
@@ -216,7 +406,30 @@ impl Voxels {
         if count.cmple(IVec3::ZERO).any() {
             return;
         }
-        self.fill(lo, lo + count - IVec3::ONE, Fill::of(material), |_| 1.0);
+        let fill = if material == AIR { Fill::Air } else { Fill::Whole(material) };
+        self.fill(lo, lo + count - IVec3::ONE, fill, |_| 255);
+    }
+
+    /// Studio 0.751: Rock -> Ice -> Water -> Snow retains 0.25, Snow -> Air empties it, Air -> Rock fills it.
+    fn replace(&mut self, lo: IVec3, count: IVec3, source: u8, target: u8) {
+        if source == target || count.cmpeq(IVec3::ZERO).any() {
+            return;
+        }
+        for x in 0..count.x {
+            for y in 0..count.y {
+                for z in 0..count.z {
+                    let at = lo + IVec3::new(x, y, z);
+                    let old = self.get(at);
+                    if old.material == source {
+                        let occupancy = if source == AIR { 255 } else { old.occupancy };
+                        let liquid = if source == WATER || target == AIR { 0 } else { self.liquid(at) };
+                        self.set_channels(at, Cell { material: target, occupancy }, liquid);
+                    } else if source == WATER && target == AIR && self.liquid(at) != 0 {
+                        self.set_channels(at, old, 0);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -224,6 +437,7 @@ impl Voxels {
 #[derive(Clone, Copy)]
 enum Fill {
     Material(u8),
+    Whole(u8),
     Air,
     Crater,
 }
@@ -237,10 +451,12 @@ impl Fill {
 /// A fill of `byte` meeting the cell `old` (the module's notes)
 fn merge(old: Cell, fill: Fill, byte: u8) -> Cell {
     match fill {
+        Fill::Whole(material) => Cell { material, occupancy: 255 },
         Fill::Crater if old.material == WATER => old,
+        Fill::Air | Fill::Crater if byte == 255 => Cell::EMPTY,
         Fill::Air | Fill::Crater => Cell { material: old.material, occupancy: old.occupancy.min(255 - byte) },
         Fill::Material(material) => {
-            if old.occupancy == 0 {
+            if old.material == AIR {
                 Cell { material, occupancy: byte }
             } else if old.material == material {
                 Cell { material, occupancy: old.occupancy.max(byte) }
@@ -264,15 +480,9 @@ fn fill_byte(value: f32) -> u8 {
     }
 }
 
-/// WriteVoxels' occupancy as a cell stores it: `floor(v · 255)`, 0 to 255
+/// WriteVoxels reads back in units of 1/256. The smallest positive value measured in Studio 0.751 was 1/256.
 fn written_byte(value: f32) -> u8 {
-    if value.is_nan() || value <= 0.0 {
-        0
-    } else if value >= 1.0 {
-        255
-    } else {
-        (value * 255.0).floor() as u8
-    }
+    ((value.clamp(0.0, 1.0) * 256.0).round() as u16).saturating_sub(1) as u8
 }
 
 fn centre(cell: IVec3) -> Vec3 {
@@ -343,6 +553,9 @@ fn cells_between(low: Vec3, high: Vec3) -> (IVec3, IVec3) {
 /// A region's first cell and its cell counts (the module's notes), None past `most` cells (a flat region counts each axis
 /// as at least one, since its planes are still made)
 fn region_cells(min: Vec3, max: Vec3, most: i64) -> Option<(IVec3, IVec3)> {
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
     let lo = (min / CELL).floor().as_ivec3();
     let hi = (max / CELL).floor().as_ivec3();
     let count = [span(lo.x, hi.x), span(lo.y, hi.y), span(lo.z, hi.z)];
@@ -441,6 +654,9 @@ fn extents(size: Vec3) -> Result<(), Flow> {
     if !(size.cmpgt(Vec3::ZERO).all()) {
         return raise("Extents cannot be empty");
     }
+    if !size.is_finite() {
+        return raise("Region is too large");
+    }
     Ok(())
 }
 
@@ -450,7 +666,30 @@ fn fill_guard(lo: IVec3, hi: IVec3) -> Result<(), Flow> {
     if count[0].saturating_mul(count[1]).saturating_mul(count[2]) > MOST_FILLED {
         return raise("Region is too large");
     }
+    let (a, b) = (split(lo).0, split(hi).0);
+    if (span(a.x, b.x) + 1).saturating_mul(span(a.y, b.y) + 1).saturating_mul(span(a.z, b.z) + 1) > MOST_CHUNKS {
+        return raise("Region is too large");
+    }
     Ok(())
+}
+
+fn write_guard(lo: IVec3, count: IVec3) -> Result<(), Flow> {
+    if count.cmpeq(IVec3::ZERO).any() {
+        return Ok(());
+    }
+    fill_guard(lo, lo + count - IVec3::ONE)
+}
+
+/// FillRegion and ReplaceMaterial take a reflected float, unlike the voxel methods' custom number checks.
+fn edit_region(lua: &Lua, engine: &Engine, args: &Args) -> Result<(IVec3, IVec3), Flow> {
+    let resolution = camera::float_argument(lua, engine, args, 2)?;
+    let (min, max) = typed(engine, args, 1, "Region3", region_of)?;
+    if resolution != 4.0 {
+        return raise("Resolution has to be 4");
+    }
+    let Some((lo, count)) = region_cells(min, max, MOST_FILLED) else { return raise("Region is too large") };
+    write_guard(lo, count)?;
+    Ok((lo, count))
 }
 
 /// An array argument of WriteVoxels at one level: a table of `length` entries, else "Bad argument <name> to 'WriteVoxels'
@@ -484,17 +723,18 @@ fn index(at: IVec3, count: IVec3) -> usize {
 
 fn read_voxels(lua: &Lua, engine: &Engine, materials: &Materials, args: &Args) -> Result<LuaMultiValue, Flow> {
     let (lo, count) = voxel_region(args)?;
+    read_guard(count, 2)?;
     let items = materials.items.iter().map(|&item| crate::lua::enum_item_value(lua, engine, item)).collect::<LuaResult<Vec<_>>>()?;
     let size = LuaValue::Vector(mlua::Vector::new(count.x as f32, count.y as f32, count.z as f32));
-    let material_table = lua.create_table()?;
-    let occupancy_table = lua.create_table()?;
+    let material_table = lua.create_table_with_capacity(count.x as usize, 1)?;
+    let occupancy_table = lua.create_table_with_capacity(count.x as usize, 1)?;
     let voxels = &engine.state.borrow().terrain;
     for x in 0..count.x {
-        let material_plane = lua.create_table()?;
-        let occupancy_plane = lua.create_table()?;
+        let material_plane = lua.create_table_with_capacity(count.y as usize, 0)?;
+        let occupancy_plane = lua.create_table_with_capacity(count.y as usize, 0)?;
         for y in 0..count.y {
-            let material_line = lua.create_table()?;
-            let occupancy_line = lua.create_table()?;
+            let material_line = lua.create_table_with_capacity(count.z as usize, 0)?;
+            let occupancy_line = lua.create_table_with_capacity(count.z as usize, 0)?;
             for z in 0..count.z {
                 let cell = voxels.get(lo + IVec3::new(x, y, z));
                 material_line.raw_set(z + 1, items[usize::from(cell.material)].clone())?;
@@ -511,10 +751,11 @@ fn read_voxels(lua: &Lua, engine: &Engine, materials: &Materials, args: &Args) -
     Ok(values([LuaValue::Table(material_table), LuaValue::Table(occupancy_table)]))
 }
 
-/// WriteVoxels: each cell set to its entry, Air or an occupancy that stores 0 leaving it empty; the arrays are checked whole
+/// WriteVoxels: each cell set to its entry, Air or a nonpositive occupancy leaving it empty; the arrays are checked whole
 /// before any cell is written
 fn write_voxels(engine: &Engine, materials: &Materials, args: &Args) -> Result<LuaMultiValue, Flow> {
     let (lo, count) = voxel_region(args)?;
+    write_guard(lo, count)?;
     let total = cell_total(count) as usize;
     let mut cells = vec![Cell::EMPTY; total];
     entries(args.get(3), "materials", count, |at, value| {
@@ -538,7 +779,12 @@ fn write_voxels(engine: &Engine, materials: &Materials, args: &Args) -> Result<L
             // (not measured: an entry that is no number)
             _ => return raise("Bad argument occupancy to 'WriteVoxels' (number expected)"),
         };
-        cells[index(at, count)].occupancy = written_byte(number as f32);
+        let cell = &mut cells[index(at, count)];
+        if number.is_nan() || number <= 0.0 {
+            *cell = Cell::EMPTY;
+        } else {
+            cell.occupancy = written_byte(number as f32);
+        }
         Ok(())
     })?;
     let mut voxels = store(engine);
@@ -547,7 +793,7 @@ fn write_voxels(engine: &Engine, materials: &Materials, args: &Args) -> Result<L
             for z in 0..count.z {
                 let at = IVec3::new(x, y, z);
                 let cell = cells[index(at, count)];
-                voxels.set(lo + at, if cell.material == AIR { Cell::EMPTY } else { cell });
+                voxels.set_channels(lo + at, cell, 0);
             }
         }
     }
@@ -569,6 +815,10 @@ pub fn install(engine: &Rc<Engine>) {
     let cframe = |engine: &Engine, args: &Args, at| typed(engine, args, at, "CoordinateFrame", cframe_arg);
     let vector = |engine: &Engine, args: &Args, at| typed(engine, args, at, "Vector3", vector_arg);
     let members: Vec<(&str, MethodFn)> = vec![
+        ("Clear", Rc::new(|_, engine, _, _| {
+            store(engine).clear();
+            Ok(none())
+        })),
         ("CountCells", Rc::new(|_, engine, _, _| Ok(values([LuaValue::Number(engine.state.borrow().terrain.count() as f64)])))),
         ("FillBlock", {
             let material = material.clone();
@@ -596,6 +846,17 @@ pub fn install(engine: &Rc<Engine>) {
                 Ok(none())
             })
         }),
+        ("FillCylinder", {
+            let material = material.clone();
+            Rc::new(move |lua, engine, _, args| {
+                let material = material(lua, engine, args, 4)?;
+                let radius = camera::float_argument(lua, engine, args, 3)?;
+                let height = camera::float_argument(lua, engine, args, 2)?;
+                let frame = cframe(engine, args, 1)?;
+                store(engine).fill_cylinder(&frame, height, radius, material)?;
+                Ok(none())
+            })
+        }),
         ("FillWedge", {
             let material = material.clone();
             Rc::new(move |lua, engine, _, args| {
@@ -613,16 +874,28 @@ pub fn install(engine: &Rc<Engine>) {
             let material = material.clone();
             Rc::new(move |lua, engine, _, args| {
                 let material = material(lua, engine, args, 3)?;
-                let resolution = camera::float_argument(lua, engine, args, 2)?;
-                let (min, max) = typed(engine, args, 1, "Region3", region_of)?;
-                // (not measured for FillRegion: ReadVoxels' and WriteVoxels' rule)
-                if resolution != 4.0 {
-                    return raise("Resolution has to be 4");
-                }
-                let Some((lo, count)) = region_cells(min, max, MOST_FILLED) else { return raise("Region is too large") };
+                let (lo, count) = edit_region(lua, engine, args)?;
                 store(engine).fill_cells(lo, count, material);
                 Ok(none())
             })
+        }),
+        ("ReplaceMaterial", {
+            let material = material.clone();
+            Rc::new(move |lua, engine, _, args| {
+                let target = material(lua, engine, args, 4)?;
+                let source = material(lua, engine, args, 3)?;
+                let (lo, count) = edit_region(lua, engine, args)?;
+                store(engine).replace(lo, count, source, target);
+                Ok(none())
+            })
+        }),
+        ("ReadVoxelChannels", {
+            let materials = materials.clone();
+            Rc::new(move |lua, engine, _, args| channels::read(lua, engine, &materials, args))
+        }),
+        ("WriteVoxelChannels", {
+            let materials = materials.clone();
+            Rc::new(move |lua, engine, _, args| channels::write(lua, engine, &materials, args))
         }),
         ("ReadVoxels", {
             let materials = materials.clone();
@@ -633,13 +906,17 @@ pub fn install(engine: &Rc<Engine>) {
             Rc::new(move |_, engine, _, args| write_voxels(engine, &materials, args))
         }),
     ];
+    let regions = regions::methods(engine);
     let mut behaviors = engine.behaviors.borrow_mut();
-    for (member, function) in members {
+    for (member, function) in members.into_iter().chain(regions) {
         if let Some(name) = engine.reflection.name_id(member) {
             behaviors.add_method(terrain, name, function);
         }
     }
 }
+
+#[cfg(test)]
+mod editing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -757,9 +1034,9 @@ mod tests {
         assert_eq!(voxels.get(at(63, 32, 2)).occupancy, 223);
     }
 
-    /// voxels-edges write-odd: WriteVoxels stores floor(v · 255): 0.5 reads 0.5, 0.333 reads 85/256.
+    /// voxels-edges write-odd: 0.5 reads 0.5, 0.333 reads 85/256.
     #[test]
-    fn written_occupancy_floors() {
+    fn written_occupancy_rounds_to_256ths() {
         assert_eq!(written_byte(0.5), 127);
         assert_eq!(written_byte(0.333), 84);
         assert_eq!(written_byte(1.5), 255);

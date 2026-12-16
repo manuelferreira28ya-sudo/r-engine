@@ -318,7 +318,10 @@ mod tests {
             let mut answered = 0;
             for &(class, method, _, word) in METHOD_ARGUMENTS {
                 let (id, name) = (engine.class_id(class).unwrap(), engine.reflection.name_id(method).unwrap());
-                if engine.behaviors.borrow().find_method_or_alias(&engine.reflection, id, name).is_some() {
+                // Keep testing the generic answers for primitive returns as their methods gain behaviours. Otherwise
+                // adding support (such as terrain regions and voxel channels) steadily shrinks this coverage.
+                let primitive = matches!(word, "bool" | "string" | "int" | "int64" | "float" | "double");
+                if !primitive && engine.behaviors.borrow().find_method_or_alias(&engine.reflection, id, name).is_some() {
                     continue;
                 }
                 let returns = types[&(class, method)];
@@ -349,7 +352,6 @@ mod tests {
                 assert_eq!(typed, right, "{class}.{method} returns {engine_type}");
                 answered += usize::from(right != "nil");
             }
-            // (the audio graph's 100-odd methods have behaviours since parity E15)
             assert!(answered > 200, "{answered}");
         }
     }

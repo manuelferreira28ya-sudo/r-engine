@@ -135,7 +135,9 @@ pub(crate) const CHECKED_EMULATED: &[(&str, &str)] = &[
     ("RunService", "BindToSimulationParallel"),
     ("SoundService", "PlayLocalSound"),
     // (tools/parity/probes/terrain_material_colors.luau)
+    ("Terrain", "CopyRegion"),
     ("Terrain", "GetMaterialColor"),
+    ("Terrain", "PasteRegion"),
     ("Terrain", "SetMaterialColor"),
     ("TestService", "Check"), ("TestService", "Error"), ("TestService", "Fail"), ("TestService", "Message"),
     ("TestService", "RegisterSuite"), ("TestService", "RegisterTest"), ("TestService", "Require"), ("TestService", "RunTestsAsync"), ("TestService", "Warn"),

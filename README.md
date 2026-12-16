@@ -1,6 +1,6 @@
 # r-engine — Emulated Roblox Engine in Rust
 
-This fork tracks [Anime-Vanguards/r-engine](https://github.com/Anime-Vanguards/r-engine) and adds an offline [Studio test runner](docs/studio-tests.md). It also extends walking paths, distance constraints, tool grips, controller input, avatar scaling and receipt handler tests. The [engine contract](docs/engine.md#known-limitations) describes the remaining gaps.
+This fork tracks [Anime-Vanguards/r-engine](https://github.com/Anime-Vanguards/r-engine) and adds an offline [Studio test runner](docs/studio-tests.md) and [Terrain support](docs/terrain.md). It also extends walking paths, distance constraints, tool grips, controller input, avatar scaling and receipt handler tests. The [engine contract](docs/engine.md#known-limitations) describes the remaining gaps.
 
 After building from source, run the included project with a server and two clients.
 

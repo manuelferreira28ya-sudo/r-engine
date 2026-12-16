@@ -435,6 +435,7 @@ pub struct Joining<'a> {
 /// what was in them, and no PlayerGui), a lone client's of the players a harness let in with no client of their own neither.
 /// No event fires for the copy: no client script runs yet.
 pub fn join(server: &Rc<Engine>, joining: &[Joining]) -> Result<(), String> {
+    let terrain = server.state.borrow_mut().terrain.snapshot();
     let mut filter = Filter::new(&server.reflection);
     filter.players = crate::services::find_service(server, server.world().game, "Players");
     let filter = Rc::new(filter);
@@ -501,6 +502,7 @@ pub fn join(server: &Rc<Engine>, joining: &[Joining]) -> Result<(), String> {
     }
     for joiner in joining {
         let (client, bridge) = (joiner.client, joiner.bridge);
+        initial_terrain(client, &terrain);
         // Copy the server's collision-group registry before client scripts run (tools/parity/probes/loopback/collision_groups.luau)
         if let Some(snapshot) = crate::services::physics::snapshot(server) {
             crate::services::physics::apply_snapshot(client, snapshot);
@@ -585,6 +587,7 @@ pub fn join_split(server: &Rc<Engine>, joiner: &Joining) -> Result<(), String> {
 /// What a split pair's join reads of its server ([`read_join`]) for its client to make its copy of ([`make_join`]): the server's
 /// part of [`join`], each value as the server held it
 pub struct JoinCopy {
+    terrain: std::sync::Arc<crate::world::terrain::Patch>,
     /// The server's Players, which the client's filter names as the server's does
     players: Option<InstanceId>,
     /// The server made the starting children both sides hold (services/starting.rs share): the client takes them too
@@ -611,6 +614,7 @@ type SentContainer = (&'static str, InstanceId, super::sendable::SNode, Vec<(Opt
 /// A [`JoinCopy`] in the form another thread can own (a server on a thread of its own, loopback/mod.rs join_threaded): its nodes and
 /// tracks in their Send form (sendable.rs), made again on the client's thread
 pub struct SentJoin {
+    terrain: std::sync::Arc<crate::world::terrain::Patch>,
     players: Option<InstanceId>,
     shared_starting: bool,
     studio: crate::project::StudioShare,
@@ -635,6 +639,7 @@ impl JoinCopy {
     pub(super) fn sent(self) -> SentJoin {
         use super::sendable::{SNode, STrack};
         SentJoin {
+            terrain: self.terrain,
             players: self.players,
             shared_starting: self.shared_starting,
             studio: self.studio,
@@ -660,6 +665,7 @@ impl SentJoin {
     pub(super) fn made(self, state: &State) -> JoinCopy {
         let mut making = super::sendable::Making::new(Some(state));
         JoinCopy {
+            terrain: self.terrain,
             players: self.players,
             shared_starting: self.shared_starting,
             studio: self.studio,
@@ -799,6 +805,7 @@ pub(super) fn read_join(server: &Rc<Engine>, server_bridge: &Rc<Bridge>, server_
     };
     let tracks = tracks.into_iter().filter(|track| track.except != Some(server_player)).collect();
     JoinCopy {
+        terrain: server.state.borrow_mut().terrain.snapshot(),
         players,
         shared_starting,
         studio,
@@ -912,6 +919,7 @@ pub(super) fn make_join(client: &Rc<Engine>, bridge: &Rc<Bridge>, client_player:
         crate::project::give_migrated_lighting(client, lighting, copy.migrated);
     }
     copying.stop();
+    initial_terrain(client, &copy.terrain);
     if let Some(snapshot) = copy.groups {
         crate::services::physics::apply_snapshot(client, snapshot);
     }
@@ -938,6 +946,14 @@ pub(super) fn make_join(client: &Rc<Engine>, bridge: &Rc<Bridge>, client_player:
         }
     }
     Ok(())
+}
+
+/// The joined world is initial state, like a mounted place. Unlike edits in a running world, its
+/// cells and query surface must agree even in a harness before the first simulation. An empty
+/// snapshot also needs publishing to consume the reset used for replacing a previous grid.
+fn initial_terrain(client: &Engine, snapshot: &crate::world::terrain::Patch) {
+    client.state.borrow_mut().terrain.receive(snapshot);
+    crate::world::terrain_surface::update(client);
 }
 
 /// A copy's values from its node, as [`copy_values`] gives them from the server's instance (`fresh`: a copy made now, else one the
@@ -1828,6 +1844,11 @@ pub fn flush(server: &Engine, bridge: &Bridge) {
 /// [`flush`], returning whether a multi-client session already sealed every bridge (so the caller skips redundant server seals)
 pub(super) fn flush_and_seal(server: &Engine, bridge: &Bridge) -> bool {
     let mut state = server.state.borrow_mut();
+    if let Some(patch) = state.terrain.outgoing()
+        && let Some(log) = state.loopback_log.as_mut()
+    {
+        log.push(Change::Message(Msg::Terrain(patch), To::View));
+    }
     let Some(mut log) = state.loopback_log.as_mut().filter(|log| !log.is_empty()).map(std::mem::take) else { return false };
     // (the copies held out of the tree for this flush let go once it is sealed, sent or not: see the hierarchy hook)
     let held: Vec<InstanceId> = if log.iter().any(|change| matches!(change, Change::Moved { held: true, .. })) {
@@ -2367,7 +2388,7 @@ fn route(server: &Engine, endpoint: &Endpoint, state: &State, links: &[Rc<Bridge
             continue;
         }
         let mask = match &message {
-            Msg::CollisionGroups(_) => live,
+            Msg::CollisionGroups(_) | Msg::Terrain(_) => live,
             Msg::Tree { parent, nodes, .. } => {
                 let mut mask = views.mask(state, *parent);
                 if moves {
@@ -3266,6 +3287,7 @@ pub fn apply(lua: &Lua, client: &Rc<Engine>, endpoint: &Rc<Endpoint>, message: M
             }
             let _ = crate::lua::instance::destroy(lua, client, copy);
         }
+        Msg::Terrain(patch) => client.state.borrow_mut().terrain.receive(&patch),
         Msg::CollisionGroups(snapshot) => {
             crate::services::physics::apply_snapshot(client, *snapshot);
         }
@@ -3617,6 +3639,7 @@ pub(super) fn apply_ref(lua: &Lua, client: &Rc<Engine>, endpoint: &Rc<Endpoint>,
             }
             let _ = crate::lua::instance::destroy(lua, client, copy);
         }
+        Msg::Terrain(patch) => client.state.borrow_mut().terrain.receive(patch),
         Msg::CollisionGroups(snapshot) => {
             crate::services::physics::apply_snapshot(client, (**snapshot).clone());
         }

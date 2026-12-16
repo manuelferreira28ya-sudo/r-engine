@@ -9,7 +9,7 @@ pub(in crate::world) mod reports;
 type PartPair = (InstanceId, InstanceId);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TouchSample { Start, Step, Published }
+pub(super) enum TouchSample { Start, Step, Published, Water }
 
 fn ordered(a: InstanceId, b: InstanceId) -> PartPair {
     (a.min(b), a.max(b))
@@ -57,6 +57,10 @@ impl Events {
     }
 
     pub fn listening(&self) -> bool { !self.interested.is_empty() }
+
+    pub(super) fn in_water(&mut self, frame: u64, a: InstanceId, b: InstanceId) {
+        self.touches.observe((a, b), frame, true, true, TouchSample::Water);
+    }
 
     pub fn freed(&mut self, dom: &crate::dom::Dom, part: InstanceId) {
         if self.blast.is_some_and(|names| dom.at(part).class == names.class) { self.armed_blasts.remove(&part); }
@@ -400,6 +404,7 @@ struct Touch {
     reported: u8,
     can_report: bool,
     sensor: bool,
+    wet: bool,
     early_end_frame: Option<u64>,
 }
 
@@ -489,8 +494,13 @@ impl TouchPairs {
         // In events/touch-impact a new overlap after flight first fires on the next
         // physical sample. A pair placed already intersecting can begin and end in one frame.
         let report_now = can_report && (sensor || sample != TouchSample::Published);
+        let wet = sample == TouchSample::Water;
         if let Some(edge) = self.find(parts) {
             let touch = &mut self.edges[edge];
+            // Water and ground belong to the same Terrain. While submerged, separation
+            // from any one solid panel cannot end this frame's contact with Terrain.
+            if touch.wet && touch.seen == frame { return; }
+            touch.wet = wet;
             touch.can_report = can_report;
             if !sensor && sample == TouchSample::Start && touch.reported != 0 {
                 touch.early_end_frame = Some(frame);
@@ -529,7 +539,7 @@ impl TouchPairs {
         let early_end_frame = (!sensor && sample == TouchSample::Start).then_some(frame);
         if early_end_frame.is_some() { self.early_end_frame = early_end_frame; }
         let touch = Touch { parts, slots, seen: frame, began: frame, overlap: frame, scheduled: true, placement: false, open: true,
-            reported, can_report, sensor, early_end_frame };
+            reported, can_report, sensor, wet, early_end_frame };
         let edge = if let Some(i) = self.free.pop() {
             self.edges[i] = touch;
             i
@@ -555,6 +565,7 @@ impl TouchPairs {
     fn gap(&mut self, pair: PartPair, depth: f32, frame: u64, sensor: bool, can_report: bool) {
         let Some(edge) = self.find([pair.0, pair.1]) else { return };
         let touch = &mut self.edges[edge];
+        if touch.wet && touch.seen == frame { return; }
         if !sensor && touch.early_end_frame != Some(frame) { return; }
         touch.can_report = can_report;
         if touch.open {
@@ -683,6 +694,9 @@ pub(super) fn install(engine: &std::rc::Rc<crate::Engine>) {
         }));
     }
     engine.behaviors.borrow_mut().add_method(class, method, crate::services::method(move |lua, engine, part, _| {
+        if engine.reflection.is_a(engine.state.borrow().dom.at(part).class, "Terrain") {
+            return crate::lua::raise("GetTouchingParts is not a valid member of Terrain");
+        }
         let root = joints::world_root(&engine.state.borrow(), &engine.reflection, part);
         let mut found = Vec::new();
         if let Some(world) = root.and_then(|root| crate::world::query::take_in_of(engine, root)) {
@@ -713,6 +727,13 @@ pub(super) fn install(engine: &std::rc::Rc<crate::Engine>) {
                     }
                 }
             });
+            let state = engine.state.borrow();
+            if root == Some(engine.world().workspace)
+                && let Some(terrain) = state.terrain_surface.part_in(&state, engine.world().workspace)
+                && crate::world::terrain_surface::touches(&state.terrain_surface, &own)
+            {
+                found.push(terrain);
+            }
         }
         crate::world::parts::list(lua, engine, &found)
     }));

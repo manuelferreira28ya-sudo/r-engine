@@ -54,6 +54,95 @@ fn has(lines: &[String], wanted: &str) -> bool {
     lines.iter().any(|line| line == wanted)
 }
 
+/// Regression: the first client code had terrain cells without a query surface. The pending
+/// reset also prevented routes on an ordinary part floor, even in a place without any voxels.
+#[test]
+fn joined_terrain_is_visible_to_a_client_before_its_first_wait() {
+    let harness = r##"
+local v = Vector3.new
+return {
+	Server = function()
+		local floor = Instance.new("Part")
+		floor.Anchored = true
+		floor.Position = v(0, -1, -64)
+		floor.Size = v(128, 2, 64)
+		floor.Parent = workspace
+		workspace.Terrain:FillRegion(Region3.new(v(-48, -12, 48), v(48, 0, 112)), 4, Enum.Material.Grass)
+	end,
+	Client = function()
+		local hit = workspace:Raycast(v(0, 40, 80), v(0, -80, 0))
+		print("joined", workspace.Terrain:CountCells(), hit and hit.Material.Name)
+		local path = game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+		path:ComputeAsync(v(-12, 3, -64), v(12, 3, -64))
+		print("first path", path.Status.Name)
+		print("@done")
+	end,
+}
+"##;
+    for (source, cells) in [(harness.to_owned(), "1152 Grass"), (harness.replace("Enum.Material.Grass", "Enum.Material.Air"), "0 nil")] {
+        let summary = run_pair("joined-terrain", &source, None, &["--physics", "on"]);
+        let lines = lines(&summary);
+        assert_eq!(summary["status"], "ok", "{lines:?}");
+        assert!(lines.contains(&format!("client print: joined {cells}")), "{lines:?}");
+        assert!(has(&lines, "client print: first path Success"), "{lines:?}");
+    }
+}
+
+/// Studio 0.750.0.7502041 server and client Play: server Grass reaches the client, the client's Sand
+/// stays local, and a one-cell Ice change leaves the neighbour as Sand. Clear erases local edits too.
+#[test]
+fn terrain_edits_reach_the_client_by_cell() {
+    let harness = r##"
+local T = workspace.Terrain
+local Start = Vector3.new(-16, 84, -80)
+local Region = Region3.new(Start, Start + Vector3.new(32, 16, 32))
+local Cell = Region3.new(Start + Vector3.new(4, 0, 0), Start + Vector3.new(8, 4, 4))
+local function materials()
+	local m = T:ReadVoxels(Region, 4)
+	return m[1][1][1].Name .. "/" .. m[2][1][1].Name
+end
+local function ray()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = {T}
+	local hit = workspace:Raycast(Vector3.new(0, 116, -64), Vector3.new(0, -64, 0), params)
+	return hit and hit.Material.Name or "nil"
+end
+return {
+	Server = function()
+		T:FillRegion(Region, 4, Enum.Material.Grass)
+		task.wait(0.35)
+		print("server sees", materials(), ray())
+		T:FillRegion(Cell, 4, Enum.Material.Ice)
+		task.wait(0.35)
+		T:Clear()
+		T:FillRegion(Cell, 4, Enum.Material.Snow)
+	end,
+	Client = function()
+		task.wait(0.15)
+		print("first", materials(), ray())
+		T:FillRegion(Region, 4, Enum.Material.Sand)
+		task.wait(0.35)
+		print("changed", materials(), ray())
+		task.wait(0.4)
+		print("cleared", materials(), ray())
+		print("@done")
+	end,
+}
+"##;
+    let summary = run_pair("terrain", harness, None, &["--physics", "on"]);
+    let lines = lines(&summary);
+    assert_eq!(summary["status"], "ok", "{lines:?}");
+    for expected in [
+        "client print: first Grass/Grass Grass",
+        "server print: server sees Grass/Grass Grass",
+        "client print: changed Sand/Ice Sand",
+        "client print: cleared Air/Snow nil",
+    ] {
+        assert!(has(&lines, expected), "{lines:?}");
+    }
+}
+
 /// A place saved with Workspace.NextGenerationPhysicsSolver Enabled says once that it runs on the standard solver: the server
 /// says it for both sides, and only with physics on
 #[test]

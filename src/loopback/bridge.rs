@@ -59,6 +59,8 @@ pub enum Msg {
     Fire { id: InstanceId, name: NameId, values: Vec<Value> },
     /// PhysicsService collision-group registry snapshot (names + collidable masks; boxed so [`Msg`] stays cache-line sized)
     CollisionGroups(Box<crate::services::physics::Snapshot>),
+    /// Cells changed in the server's voxel store this frame, shared by every client.
+    Terrain(std::sync::Arc<crate::world::terrain::Patch>),
     /// A WorldModel's own collision groups, as a snapshot: in the place of their first change in a frame, or in front of the
     /// Parent message of a copy that comes back into the replicated containers (a new copy gets them in its Tree)
     WorldGroups { id: InstanceId, snapshot: Box<crate::services::physics::Snapshot> },

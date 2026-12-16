@@ -347,6 +347,148 @@ fn walk(source: &str) {
 }
 
 #[test]
+fn a_terrain_ceiling_only_blocks_the_curb_beneath_it() {
+    walk(r##"
+        block(v(0, 1.5, 0), v(200, 2, 100))
+        workspace.Terrain:FillBlock(CFrame.new(0, 16, 0), v(72, 16, 120), Enum.Material.Brick)
+        task.wait()
+        local path = service:CreatePath({AgentCanJump=false, AgentHeight=5})
+        local from, to = v(-70, 5.5, 0), v(70, 5.5, 0)
+        path:ComputeAsync(from, to)
+        assert(path.Status == success)
+        local curb = block(v(90, 3, 40), v(4, 1, 4))
+        assert(path:CheckOcclusionAsync(1) == -1, "distant curb")
+        path:ComputeAsync(from, to)
+        assert(path.Status == success and #path:GetWaypoints() == 36)
+        curb.Position = v(0, 3, 0)
+        assert(path:CheckOcclusionAsync(1) > 0, "low ceiling over local curb")
+        path:ComputeAsync(from, to)
+        assert(path.Status == success)
+        local widest = 0
+        for _, pt in path:GetWaypoints() do widest = math.max(widest, math.abs(pt.Position.Z)) end
+        assert(widest >= 2 and widest < 10, tostring(widest))
+    "##);
+}
+
+#[test]
+fn a_terrain_interior_cannot_be_opened_by_partial_occupancy() {
+    walk(r##"
+        block(v(0, -1, 0), v(100, 2, 100))
+        local t = workspace.Terrain
+        local path = service:CreatePath({AgentCanJump=false})
+        local from, to = v(-16, 3, 0), v(16, 3, 0)
+        for _, material in {Enum.Material.Brick, Enum.Material.Rock} do
+            t:FillRegion(Region3.new(v(-32, -12, -12), v(32, 12, 12)), 4, material)
+            task.wait()
+            path:ComputeAsync(from, to)
+            assert(path.Status == noPath)
+            for _, x in {-16, 16} do
+                local at = v(x, 0, 0)
+                t:WriteVoxels(Region3.new(at, at + v(4, 4, 4)), 4, {{{material}}}, {{{255/256}}})
+            end
+            task.wait()
+            path:ComputeAsync(from, to)
+            assert(path.Status == noPath and #path:GetWaypoints() == 0, "buried endpoints")
+            t:Clear()
+            task.wait()
+            path:ComputeAsync(from, to)
+            assert(path.Status == success)
+        end
+    "##);
+}
+
+#[test]
+fn terrain_away_from_a_route_or_below_a_bridge_does_not_disable_it() {
+    walk(r##"
+        local t=workspace.Terrain
+        block(v(0,-1,0),v(200,2,200))
+        t:FillBlock(CFrame.new(800,5,20),v(32,32,32),Enum.Material.Grass)
+        t:FillBlock(CFrame.new(0,-12,0),v(64,16,64),Enum.Material.Water)
+        task.wait()
+        local path=service:CreatePath({AgentCanJump=false})
+        path:ComputeAsync(a,b)
+        assert(path.Status==success and #path:GetWaypoints()==6)
+        for _,point in path:GetWaypoints() do assert(point.Label=="Plastic" and point.Position.Y==0) end
+        assert(path:CheckOcclusionAsync(1)==-1)
+    "##);
+}
+
+#[test]
+fn paths_cross_published_terrain_and_observe_cell_edits() {
+    walk(r##"
+        local t=workspace.Terrain
+        t:FillBlock(CFrame.new(0,-8,0),v(160,16,96),Enum.Material.Brick)
+        task.wait()
+        local left,right=v(-20,3,0),v(20,3,0)
+        local path=service:CreatePath({AgentCanJump=false})
+        local blocked,unblocked={},{}
+        path.Blocked:Connect(function(i) table.insert(blocked,i) end)
+        path.Unblocked:Connect(function(i) table.insert(unblocked,i) end)
+        path:ComputeAsync(left,right)
+        assert(path.Status==success and #path:GetWaypoints()==11)
+        for _,point in path:GetWaypoints() do
+            assert(point.Label=="Brick" and point.Position.Y==0)
+        end
+        local function wall(material)
+            t:FillBlock(CFrame.new(0,12,0),v(8,24,16),material)
+            task.wait(.25)
+        end
+        wall(Enum.Material.Brick)
+        local at=path:CheckOcclusionAsync(1)
+        assert(at>1 and at<11 and #blocked==1 and blocked[1]==at, tostring(at))
+        local detour=service:FindPathAsync(left,right)
+        assert(detour.Status==success)
+        local widest=0
+        for _,point in detour:GetWaypoints() do widest=math.max(widest,math.abs(point.Position.Z)) end
+        assert(widest>=9.99)
+        wall(Enum.Material.Air)
+        assert(path:CheckOcclusionAsync(1)==-1 and #unblocked==1)
+        t:Clear()
+        task.wait(.25)
+        assert(path:CheckOcclusionAsync(1)>0)
+    "##);
+}
+
+#[test]
+fn grass_and_a_part_share_navigation_and_use_the_correct_material() {
+    walk(r##"
+        local t=workspace.Terrain
+        t:FillBlock(CFrame.new(0,-8,0),v(128,16,80),Enum.Material.Grass)
+        local endBlock=block(v(82,1,0),v(60,2,50))
+        task.wait()
+        local p=service:CreatePath({AgentCanJump=false})
+        p:ComputeAsync(v(-12,5,0),v(88,5,0))
+        assert(p.Status==success)
+        local pts=p:GetWaypoints()
+        assert(pts[1].Label=="Grass" and pts[#pts].Label=="Plastic")
+        for _,pt in pts do assert(math.abs(pt.Position.Y-2)<.01 and math.abs(pt.Position.Z)<.01) end
+        local wall=block(v(4,10,0),v(4,16,20))
+        assert(p:CheckOcclusionAsync(1)>0)
+        wall:Destroy()
+        assert(p:CheckOcclusionAsync(1)==-1)
+    "##);
+}
+
+#[test]
+fn terrain_walls_are_obstacles_on_a_part_floor() {
+    walk(r##"
+        block(v(0,-1,0),v(150,2,80))
+        local t=workspace.Terrain
+        t:FillBlock(CFrame.new(0,8,0),v(8,48,96),Enum.Material.Brick)
+        task.wait()
+        local p=service:CreatePath({AgentCanJump=false})
+        p:ComputeAsync(v(-20,3,0),v(20,3,0))
+        assert(p.Status==noPath)
+        p:ComputeAsync(v(0,3,-12),v(0,3,12))
+        assert(p.Status==noPath)
+        t:Clear()
+        task.wait()
+        p:ComputeAsync(v(-20,3,0),v(20,3,0))
+        assert(p.Status==success)
+    "##);
+}
+
+#[test]
 fn grounded_points_follow_the_floor_and_keep_their_types() {
     walk(r##"
         local floor = block(v(0, -1, 0), v(200, 2, 200))

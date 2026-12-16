@@ -324,6 +324,21 @@ impl Polytope {
         Polytope { center, axes, half, vertices, vertex_count: 8, normals, normal_count: 3, edges, edge_count: 3 }
     }
 
+    /// A plane triangle for sweeping a convex subject against Terrain. Its face normal and
+    /// three edge directions suffice for the separating-axis test.
+    pub(super) fn triangle(points: [DVec3; 3], normal: DVec3) -> Polytope {
+        let [a, b, c] = points;
+        let center = (a + b + c) / 3.0;
+        let half = (a - center).abs().max((b - center).abs()).max((c - center).abs());
+        let mut vertices = [DVec3::ZERO; 8];
+        vertices[..3].copy_from_slice(&points);
+        let mut normals = [DVec3::ZERO; 5];
+        normals[0] = normal;
+        let mut edges = [DVec3::ZERO; 6];
+        edges[..3].copy_from_slice(&[(b-a).normalize(), (c-b).normalize(), (a-c).normalize()]);
+        Polytope { center, axes: [DVec3::X, DVec3::Y, DVec3::Z], half, vertices, vertex_count: 3, normals, normal_count: 1, edges, edge_count: 3 }
+    }
+
     /// `hull` in `frame` (unit axes)
     pub fn of_hull(frame: &Affine3A, hull: &Hull) -> Polytope {
         let axes = axes_of_frame(frame);
@@ -368,6 +383,7 @@ impl Polytope {
     /// positions in query_wedges.luau (Studio 0.747, client and server). Compare relative to the centre so translation cancels.
     fn support(&self, direction: DVec3) -> DVec3 {
         let order: &[usize] = match self.vertex_count {
+            3 => &[0, 1, 2],
             6 => &[0, 1, 5, 4, 2, 3],
             5 => &[1, 2, 3, 0, 4],
             _ => return box_cast::CastBox { centre: self.center, axes: self.axes, half: self.half }.support(direction),

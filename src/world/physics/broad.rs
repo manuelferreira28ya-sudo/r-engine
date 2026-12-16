@@ -551,6 +551,19 @@ impl Broad {
         self.wake_at(bodies, bodies, body);
     }
 
+    pub fn wake_terrain(&mut self, bodies: &Bodies, world: crate::InstanceId, lo: Vec3, hi: Vec3) {
+        self.resting.overlaps(Bounds { lo, hi }, |slot| {
+            let shape = &bodies.shapes[slot];
+            if bodies.meta[shape.body].world == world {
+                self.wake.push(shape.body);
+            }
+        });
+    }
+
+    pub fn wake_edited(&mut self, bodies: &Bodies, body: BodyId, skip: Option<crate::InstanceId>) {
+        self.wake_except(bodies, bodies, body, skip);
+    }
+
     pub fn has_resting_shapes(&self) -> bool { self.resting.root != NONE }
 
     /// Whether any resting sleeping shape overlaps any shape of `body` (padded by wake_at's 0.05).
@@ -599,8 +612,13 @@ impl Broad {
     }
 
     pub fn wake_at(&mut self, resting: &Bodies, scene: &Bodies, body: BodyId) {
+        self.wake_except(resting, scene, body, None);
+    }
+
+    fn wake_except(&mut self, resting: &Bodies, scene: &Bodies, body: BodyId, skip: Option<crate::InstanceId>) {
         let m = &scene.meta[body];
         for shape in &scene.shapes[m.shapes.clone()] {
+            if skip == Some(shape.part) { continue; }
             let bounds = Bounds::of(shape).swept(Vec3::ZERO, 0.05);
             self.resting.overlaps(bounds, |index| {
                 let other = &resting.shapes[index];

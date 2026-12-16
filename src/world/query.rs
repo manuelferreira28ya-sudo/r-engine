@@ -5,8 +5,9 @@
 //!
 //! Fidelity: parts are their collision shapes where Roblox's are simple (Block a box, Ball a
 //! sphere of the smallest axis, Cylinder along X, a wedge and a corner wedge their own: world/convex.rs; a TrussPart is its box,
-//! measured). With physics enabled, casts use the scaled convex pieces of a MeshPart or union. Terrain holds
-//! no voxels and is never hit. GetPartBoundsInBox, GetPartBoundsInRadius and the Region3 queries meet a wedge's box (measured). Casts follow Roblox's documented rules: nothing a ray starts inside
+//! measured). With physics enabled, casts use the scaled convex pieces of a MeshPart or union. Workspace casts
+//! also meet the Terrain's solid and water surfaces. GetPartBoundsInBox, GetPartBoundsInRadius and the Region3
+//! queries meet a wedge's box (measured). Casts follow Roblox's documented rules: nothing a ray starts inside
 //! or a shape starts overlapping is hit, parts with CanQuery and CanCollide both off are skipped (CanQuery off alone hides
 //! nothing: measured), RespectCanCollide skips parts with CanCollide off, and a part whose collision group does not collide with
 //! the params' CollisionGroup is skipped ([`Filter::groups_pass`]). A
@@ -33,6 +34,7 @@ use super::box_cast;
 use super::broadphase::{self, Entry};
 use super::convex;
 use crate::meshes_collision::query::Sweep;
+use super::terrain_surface::{self, Trace};
 use super::grid::{self, Passed, Walked};
 use super::{cframe_arg, cframe_name, frame, vector_arg};
 use crate::{
@@ -139,6 +141,7 @@ pub struct Filter {
     /// IncludeInstances
     pub include_instances: Listed,
     pub respect_can_collide: bool,
+    ignore_water: bool,
     pub max_parts: usize,
     /// Parts with CanQuery and CanCollide both off are seen too (the PlayerMouse's view of the Workspace: world/mouse.rs); never set
     /// from a query's params
@@ -289,6 +292,7 @@ impl Filter {
         let excluded = self.exclude_instances.read(&get("ExcludeInstances"));
         let included = self.include_instances.read(&get("IncludeInstances"));
         self.respect_can_collide = matches!(get("RespectCanCollide"), LuaValue::Boolean(true));
+        self.ignore_water = matches!(get("IgnoreWater"), LuaValue::Boolean(true));
         // (the group the params name, Default when none are given, in the queried world's groups)
         let (group_mask, named) = match get("CollisionGroup") {
             LuaValue::String(name) => super::super::services::physics::query_mask(engine, world, &name.as_bytes()),
@@ -342,6 +346,7 @@ impl Filter {
         self.exclude_instances.read(&LuaValue::Nil);
         self.include_instances.read(&LuaValue::Nil);
         self.respect_can_collide = false;
+        self.ignore_water = false;
         self.max_parts = 0;
     }
 }
@@ -1343,12 +1348,15 @@ fn optional_object(args: &Args, at: usize) -> Result<Option<InstanceId>, Flow> {
     }
 }
 
-/// A bool argument (FindPartOnRay's terrainCellsAreCubes and ignoreWater, which r-engine's world has no use for): nil, a boolean, a
+/// A bool argument (FindPartOnRay's terrainCellsAreCubes and ignoreWater): nil, a boolean, a
 /// number, or the string "true" or "false" (measured: "1" raises "Unable to cast string to bool").
-fn bool_argument(engine: &Engine, args: &Args, at: usize) -> Result<(), Flow> {
+fn bool_argument(engine: &Engine, args: &Args, at: usize) -> Result<bool, Flow> {
     match args.get(at) {
-        LuaValue::Nil | LuaValue::Boolean(_) | LuaValue::Number(_) | LuaValue::Integer(_) => Ok(()),
-        LuaValue::String(text) if matches!(text.as_bytes().as_ref(), b"true" | b"false") => Ok(()),
+        LuaValue::Nil => Ok(false),
+        LuaValue::Boolean(b) => Ok(*b),
+        LuaValue::Number(n) => Ok(*n != 0.0),
+        LuaValue::Integer(n) => Ok(*n != 0),
+        LuaValue::String(text) if matches!(text.as_bytes().as_ref(), b"true" | b"false") => Ok(text.as_bytes().as_ref() == b"true"),
         value => raise(format!("Unable to cast {} to bool", super::camera::cast_name(engine, value))),
     }
 }
@@ -1378,9 +1386,10 @@ fn ray_argument(engine: &Engine, args: &Args, at: usize) -> Result<(Vec3, Vec3),
 }
 
 /// The part a Shapecast or GetPartsInPart is given, after the casts: a BasePart, else `message`
-fn base_part(engine: &Engine, part: Option<InstanceId>, message: &str) -> Result<InstanceId, Flow> {
+fn base_part(engine: &Engine, part: Option<InstanceId>, message: &str, terrain_error: &str) -> Result<InstanceId, Flow> {
     let state = engine.state.borrow();
     match part.and_then(|id| state.dom.get(id).map(|instance| (id, instance.class))) {
+        Some((_, class)) if engine.reflection.is_a(class, "Terrain") => raise(terrain_error.to_string()),
         Some((id, class)) if engine.reflection.is_a(class, "BasePart") => Ok(id),
         _ => raise(message.to_string()),
     }
@@ -1403,7 +1412,29 @@ fn read_instances(value: &LuaValue, ids: &mut Vec<InstanceId>) -> usize {
     read
 }
 
-fn material_of(engine: &Engine, part: InstanceId) -> Option<EnumItemId> {
+/// The hit's material is part of the contact for Terrain and a property of the part otherwise.
+type QueryHit = (Hit, Option<u8>);
+
+fn with_terrain(engine: &Engine, state: &State, world: InstanceId, filter: &Filter, trace: Trace<'_>, direction: Vec3, nearest: Option<Hit>) -> Option<QueryHit> {
+    let surface = &state.terrain_surface;
+    if world == engine.world().workspace && !surface.is_empty()
+        && let Some(part) = surface.part_in(state, world)
+        && filter.groups_pass(state, part) && filter.admits(state, part)
+    {
+        let enabled = |name| engine.reflection.name_id(name).and_then(|key| state.dom.boolean(part, key)) != Some(false);
+        if (enabled("CanCollide") || !filter.respect_can_collide && enabled("CanQuery"))
+            && let Some((hit, material)) = terrain_surface::trace(surface, trace, direction, filter.ignore_water, nearest.map_or(f32::INFINITY, |h| h.distance))
+        {
+            return Some((hit, Some(material)));
+        }
+    }
+    nearest.map(|hit| (hit, None))
+}
+
+fn material_of(engine: &Engine, part: InstanceId, terrain: Option<u8>) -> Option<EnumItemId> {
+    if let Some(material) = terrain {
+        return engine.reflection.enum_item("Material", super::terrain::material_enum(material));
+    }
     let name = engine.reflection.name_id("Material")?;
     engine.state.borrow().dom.raw_get(part, name).and_then(Value::as_enum)
 }
@@ -1414,22 +1445,22 @@ fn vector_lua(v: Vec3) -> LuaValue {
 
 /// A RaycastResult (a read-only prelude proxy, typeof "RaycastResult": prelude.luau RaycastResult, its members, tostring and
 /// equality).
-fn result_value(lua: &Lua, engine: &Rc<Engine>, hit: &Hit) -> LuaResult<LuaValue> {
+fn result_value(lua: &Lua, engine: &Rc<Engine>, (hit, terrain): QueryHit) -> LuaResult<LuaValue> {
     let make: LuaFunction = engine.prelude().exports.raw_get("RaycastResult")?;
     let data = lua.create_table()?;
     data.set("Instance", instance_value(lua, engine, hit.part)?)?;
     data.set("Position", vector_lua(hit.position))?;
     data.set("Normal", vector_lua(hit.normal))?;
     data.set("Distance", hit.distance as f64)?;
-    if let Some(material) = material_of(engine, hit.part) {
+    if let Some(material) = material_of(engine, hit.part, terrain) {
         data.set("Material", enum_item_value(lua, engine, material)?)?;
     }
     make.call(data)
 }
 
-fn hit_values(lua: &Lua, engine: &Rc<Engine>, hit: Option<Hit>) -> Result<LuaMultiValue, Flow> {
+fn hit_values(lua: &Lua, engine: &Rc<Engine>, hit: Option<QueryHit>) -> Result<LuaMultiValue, Flow> {
     Ok(match hit {
-        Some(hit) => values([result_value(lua, engine, &hit)?]),
+        Some(hit) => values([result_value(lua, engine, hit)?]),
         None => values([LuaValue::Nil]),
     })
 }
@@ -1466,9 +1497,8 @@ pub(super) fn parts_table(lua: &Lua, engine: &Rc<Engine>, parts: impl IntoIterat
 /// objects_arg takes one (nil holes skipped, a table in it "Unable to cast value to Object": measured).
 fn find_part_on_ray(lua: &Lua, engine: &Rc<Engine>, world: InstanceId, args: &Args, listed: bool, include: bool) -> Result<LuaMultiValue, Flow> {
     let bools = if include { 3 } else { 4 };
-    for at in (3..=bools).rev() {
-        bool_argument(engine, args, at)?;
-    }
+    let ignore_water = bool_argument(engine, args, bools)?;
+    if !include { bool_argument(engine, args, 3)?; }
     let mut entries = None;
     let list = if listed {
         let table = super::objects_arg(args, 2)?;
@@ -1487,6 +1517,7 @@ fn find_part_on_ray(lua: &Lua, engine: &Rc<Engine>, world: InstanceId, args: &Ar
     let (origin, direction) = ray_argument(engine, args, 1)?;
     let mut filter = query_cache(engine).spare.take();
     filter.read_list(engine, world, &list, include);
+    filter.ignore_water = ignore_water;
     // (its call and its list cost a client more than a Raycast's; its walk, the parts it meets and its filter's checks as a
     // Raycast's: cost.rs FIND_PART_ON_RAY)
     charge_query(engine, crate::cost::FIND_PART_ON_RAY + entries.map_or(0.0, |entries| crate::cost::FIND_PART_ON_RAY_LIST + entries as f64 * crate::cost::FIND_PART_ON_RAY_LISTED));
@@ -1500,8 +1531,8 @@ fn find_part_on_ray(lua: &Lua, engine: &Rc<Engine>, world: InstanceId, args: &Ar
     keep_filter(engine, filter);
     let air = engine.reflection.enum_item("Material", "Air");
     Ok(match hit {
-        Some(hit) => {
-            let material = match material_of(engine, hit.part) {
+        Some((hit, terrain)) => {
+            let material = match material_of(engine, hit.part, terrain) {
                 Some(item) => enum_item_value(lua, engine, item)?,
                 None => LuaValue::Nil,
             };
@@ -1622,12 +1653,13 @@ fn cast_counts<'a>(state: &State, near: impl IntoIterator<Item = (InstanceId, &'
 /// hit and by [`cast_counts`] for what its path (along `direction`, `enter` the shape's entry test) meets. It takes in
 /// `world`'s parts ([`take_in_of`]); a WorldModel outside the DataModel has none.
 #[allow(clippy::too_many_arguments)]
-fn cast_and_count(engine: &Engine, world: InstanceId, filter: &Filter, direction: Vec3, enter: impl Fn(&Entry, f32) -> Option<f32>, swept: Option<(Vec3, Vec3)>, moving: Sweep<'_>, cast: impl Fn(&State, &[(InstanceId, Entry)]) -> Option<Hit>) -> (Option<Hit>, (usize, usize)) {
+fn cast_and_count(engine: &Engine, world: InstanceId, filter: &Filter, direction: Vec3, enter: impl Fn(&Entry, f32) -> Option<f32>, swept: Option<(Vec3, Vec3)>, moving: Sweep<'_>, cast: impl Fn(&State, &[(InstanceId, Entry)]) -> Option<Hit>) -> (Option<QueryHit>, (usize, usize)) {
     let Some(index) = take_in_of(engine, world) else { return (None, (0, 0)) };
     let then = |near: &[(InstanceId, Entry)]| {
         let state = engine.state.borrow();
         let hit = moving.cast(&state, near, direction, |part, entry| filter.sees(&state, part, entry), |parts| cast(&state, parts));
-        let (met, admitted, walks) = cast_counts(&state, near.iter().map(|(part, entry)| (*part, entry)), filter, hit.map(|hit| hit.distance), direction.length(), &enter, |_, _| 1);
+        let hit = with_terrain(engine, &state, world, filter, Trace::Shape(&moving), direction, hit);
+        let (met, admitted, walks) = cast_counts(&state, near.iter().map(|(part, entry)| (*part, entry)), filter, hit.map(|(hit, _)| hit.distance), direction.length(), &enter, |_, _| 1);
         drop(state);
         charge_query(engine, walks);
         (hit, (met, admitted))
@@ -1643,7 +1675,7 @@ fn cast_and_count(engine: &Engine, world: InstanceId, filter: &Filter, direction
 /// its unanchored ones, each list in its order; the order across cells is inferred), and what its path meets up to its hit
 /// ([`cast_counts`], [`charge_cast`]) plus what a client's walk spends on the way ([`charge_ray_walk`]). It takes in `world`'s
 /// parts ([`take_in_of`]).
-fn raycast(engine: &Engine, world: InstanceId, filter: &Filter, origin: Vec3, direction: Vec3) -> Option<Hit> {
+fn raycast(engine: &Engine, world: InstanceId, filter: &Filter, origin: Vec3, direction: Vec3) -> Option<QueryHit> {
     let index = take_in_of(engine, world)?;
     let reach = cut(direction);
     let (hit, counts, walk) = walk_ray(engine, index, origin, reach, |near, passed| {
@@ -1668,11 +1700,12 @@ fn raycast(engine: &Engine, world: InstanceId, filter: &Filter, origin: Vec3, di
             None => surface(solid),
         };
         let hit = cast_ray_by(parts(), |part, entry| filter.sees(&state, part, entry), origin, reach, 0.0, None, intersect);
+        let hit = with_terrain(engine, &state, world, filter, Trace::Ray(origin), reach, hit);
         let enter = |entry: &Entry, grow| {
             if grow == 0.0 { intersect(&entry.solid).map(|h| h.time) } else { ray_solid(&entry.solid, origin, reach, grow).map(|(t, _)| t) }
         };
-        let (met, admitted, walks) = cast_counts(&state, parts(), filter, hit.map(|hit| hit.distance), reach.length(), enter, |entry, until| ray_checks(entry, origin, reach, until));
-        (hit, (met, admitted, walks), ray_walk(near, passed, hit, reach, intersect))
+        let (met, admitted, walks) = cast_counts(&state, parts(), filter, hit.map(|(hit, _)| hit.distance), reach.length(), enter, |entry, until| ray_checks(entry, origin, reach, until));
+        (hit, (met, admitted, walks), ray_walk(near, passed, hit.map(|(h, _)| h), reach, intersect))
     });
     charge_query(engine, counts.2);
     charge_cast(engine, (counts.0, counts.1), crate::cost::RAY_MET, crate::cost::RAY_CROSSED, 0);
@@ -1927,7 +1960,7 @@ pub fn install(engine: &Rc<Engine>) {
         let params = params_argument(engine, args, 3, Params::Raycast)?;
         let direction = vector3(engine, args, 2)?;
         let part = object_argument(args, 1)?;
-        let part = base_part(engine, part, "Shapecast argument #1 expects a BasePart")?;
+        let part = base_part(engine, part, "Shapecast argument #1 expects a BasePart", "Shapecasted part cannot be Terrain.")?;
         // the part's shape where it is, or where cframeOverride puts it and at sizeOverride's size
         // (WorldRoot:Shapecast's optional parameters; Roblox's reference), checked as a client checks them: a negative side of
         // sizeOverride, then the size as a Blockcast's, the direction and the frame (measured)
@@ -2031,7 +2064,7 @@ pub fn install(engine: &Rc<Engine>) {
     members.push(("GetPartsInPart", method(|lua, engine, world, args| {
         // (its part checked before its params are cast: measured)
         let part = object_argument(args, 1)?;
-        let part = base_part(engine, part, "Part parameter must be BasePart")?;
+        let part = base_part(engine, part, "Part parameter must be BasePart", "GetPartsInPart does not support Terrain.")?;
         let params = params_argument(engine, args, 2, Params::Overlap)?;
         let filter = take_filter(engine, world, Params::Overlap, &params);
         let query = solid(&engine.state.borrow(), engine, part);

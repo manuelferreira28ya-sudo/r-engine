@@ -67,6 +67,21 @@ impl Rect {
         Barrier { centre: (self.lo + self.hi) * 0.5, x: Vec2::X, half: (self.hi - self.lo) * 0.5 + radius }
     }
 
+    /// Only the part of a curb under a low ceiling loses headroom. Computing this intersection
+    /// also keeps the same clearance when either a floor or a ceiling spans several panels.
+    fn low_ceiling(self, bottom: f32, agent: Agent, curbs: &[Floor], blocked: &mut Vec<Barrier>) -> Option<()> {
+        for curb in curbs {
+            if bottom >= curb.y + agent.height { continue; }
+            let lo = curb.bounds.lo.max(self.lo - agent.radius);
+            let hi = curb.bounds.hi.min(self.hi + agent.radius);
+            if hi.cmpgt(lo).all() {
+                if blocked.len() >= MAX_BARRIERS { return None; }
+                blocked.push(Rect { lo, hi }.barrier(0.0));
+            }
+        }
+        Some(())
+    }
+
     /// The narrow gap between two opposing edges, only where they actually overlap. Neither a
     /// corner contact nor two undersized stepping stones can supply an agent-wide approach.
     fn seam(self, other: Self, diameter: f32) -> Option<Self> {
@@ -169,9 +184,6 @@ impl Layer {
         let bounds = Rect { lo: lo.xz(), hi: hi.xz() };
         let world = broadphase::take_in(engine, engine.world().workspace).0?;
         let mut state = engine.state.borrow_mut();
-        if state.terrain.count() != 0 {
-            return None;
-        }
         let r = &engine.reflection;
         let anchored = r.name_id("Anchored")?;
         let material = r.name_id("Material")?;
@@ -247,6 +259,24 @@ impl Layer {
                 material: state.dom.raw_get(id, material).and_then(Value::as_enum)?,
             });
         }
+        // Project only flat published ground. Keep tilted faces, the sides of walls and
+        // overhangs as conservative bounds. A distant voxel need not disable an indoor path.
+        let mut panels = Vec::new();
+        let collidable = r.name_id("CanCollide")?;
+        let terrain = state.terrain_surface.part_in(&state, engine.world().workspace)
+            .filter(|&id| state.dom.boolean(id, collidable) != Some(false));
+        if state.terrain.edits_near(lo, hi) { return None; }
+        if let Some(id) = terrain {
+            for panel in state.terrain_surface.walk_panels(lo, hi)? {
+                if panels.len() == 8192 { return None; }
+                if let Some(name) = panel.floor {
+                    if floors.len() >= MAX_PARTS { return None; }
+                    floors.push(Floor { part: id, bounds: Rect { lo: panel.lo.xz(), hi: panel.hi.xz() },
+                        bottom: panel.lo.y, y: panel.hi.y, material: r.enum_item("Material", name)? });
+                }
+                panels.push(panel);
+            }
+        }
         let ground = |point: Vec3| floors.iter()
             .filter(|floor| floor.bounds.contains(point.xz()) && floor.y <= point.y + EPS && floor.y >= point.y - depth)
             .map(|floor| floor.y).max_by(f32::total_cmp);
@@ -266,6 +296,30 @@ impl Layer {
         floors.retain(|floor| (floor.y - y).abs() <= EPS);
         let mut barriers = Vec::new();
         let mut unknown = Vec::new();
+        for panel in panels {
+            if panel.hi.y <= y + EPS || panel.lo.y >= y + agent.height + CURB { continue; }
+            let bounds = Rect { lo: panel.lo.xz(), hi: panel.hi.xz() };
+            let set = if panel.water { &mut unknown } else { &mut barriers };
+            if panel.lo.y < y + agent.height {
+                if set.len() >= MAX_BARRIERS { return None; }
+                set.push(bounds.barrier(agent.radius));
+            } else {
+                bounds.low_ceiling(panel.lo.y, agent, &curbs, set)?;
+            }
+        }
+        // A start or finish buried inside a thick wall can lie behind every exposed face.
+        // Test the core of each endpoint too. Swimming needs a different planner.
+        if terrain.is_some() {
+            for p in [from, to] {
+                let centre = Vec3::new(p.x, y + agent.height * 0.5, p.z);
+                let at = (centre / 4.0).floor().as_ivec3();
+                let cell = state.terrain.get(at);
+                if cell.is_water() { return None; }
+                if cell.read() == 1.0 || state.terrain.enclosed_solid(at) {
+                    barriers.push(Rect { lo: p.xz(), hi: p.xz() }.barrier(agent.radius));
+                }
+            }
+        }
         for (id, entry, centre, reach) in nearby {
             let bottom = centre.y - reach.y;
             if !entry.can_collide || centre.y + reach.y <= y + EPS || bottom >= y + agent.height + CURB || curbs.iter().any(|f| f.part == id) {
@@ -274,18 +328,8 @@ impl Layer {
             if bottom >= y + agent.height {
                 // A low ceiling can clear the base and still hit the head above a curb. Only
                 // exclude the overlap, using a conservative world box for a turned ceiling.
-                for curb in &curbs {
-                    if bottom < curb.y + agent.height {
-                        let lo = curb.bounds.lo.max((centre - reach).xz() - agent.radius);
-                        let hi = curb.bounds.hi.min((centre + reach).xz() + agent.radius);
-                        if hi.cmpgt(lo).all() {
-                            barriers.push(Rect { lo, hi }.barrier(0.0));
-                            if barriers.len() > MAX_BARRIERS {
-                                return None;
-                            }
-                        }
-                    }
-                }
+                let ceiling = Rect { lo: (centre - reach).xz(), hi: (centre + reach).xz() };
+                ceiling.low_ceiling(bottom, agent, &curbs, &mut barriers)?;
                 continue;
             }
             let m = entry.solid.frame.matrix3;

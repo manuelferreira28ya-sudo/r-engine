@@ -1721,6 +1721,7 @@ fn install_run_service(engine: &Rc<Engine>, behaviors: &mut Behaviors, reflectio
             // (the legacy motors turn toward their DesiredAngle: world/joints.rs step_motors)
             crate::luau_profile::engine_step("joints", || crate::world::joints::step_motors(engine));
             let physics_signals = crate::luau_profile::engine_step("physics", || {
+                crate::world::terrain_surface::update(engine);
                 if engine.options.physics {
                     crate::world::physics::step(engine, delta)
                 } else {

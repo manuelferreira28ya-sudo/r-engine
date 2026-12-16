@@ -312,8 +312,7 @@ fn service(state: &mut State, reflection: &Reflection, game: InstanceId, name: &
     Some(made)
 }
 
-/// The Workspace's Terrain (Studio's Workspace always holds one; scripts adorn and parent to it, and it draws nothing and holds no
-/// voxels here), made when it is missing.
+/// The Workspace's Terrain, made when it is missing. Its voxels and contact surface belong to the world.
 pub fn terrain(engine: &Engine, workspace: InstanceId) -> Option<InstanceId> {
     make_terrain(&mut engine.state.borrow_mut(), &engine.reflection, engine.world().camera, workspace)
 }

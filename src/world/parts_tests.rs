@@ -296,8 +296,8 @@ fn start_server() -> (Lua, Rc<Engine>) {
 }
 
 /// GetRootPart is AssemblyRootPart; GetConnectedParts() the part and each of its joints' parts (one for each joint), GetConnectedParts(true)
-/// a free assembly's tree from its root (joints touching the better ranked part first, then the newer; each part before its children,
-/// the newest joint's child first) and a component holding an anchored part a stack walk from the part; outside every world the part
+/// a free assembly's tree from its root (joints touching the better ranked part first, then the later made; each part before its children,
+/// the last listed joint's child first) and a component holding an anchored part a stack walk from the part; outside every world the part
 /// alone and an empty list. Each line is a 0.747 client's (and its server's) answer.
 #[test]
 fn connected_parts_list_and_walk_as_a_client_does() {
@@ -341,6 +341,47 @@ fn connected_parts_list_and_walk_as_a_client_does() {
         Is(Names(XC:GetConnectedParts(true)), "XC,XA,X,XB,XD", "anchored tree from a leaf")
         "#,
     );
+}
+
+/// Studio 0.750.0.7502041, server Play: a square with the far joints made BX then AX, parented AX then BX. AX wins
+/// even if BX enters last or comes back. Reversing the parts' order in the model reverses the root's children only.
+#[test]
+fn cycles_choose_by_creation_and_visit_children_by_listing() {
+    check_play(r#"
+        local function Square(Order, Kind, Placed, Walk, Cut)
+            local Model, P = Instance.new("Model"), {}
+            for Name in Order:gmatch(".") do
+                P[Name] = Part(Name, false, nil, Model)
+            end
+            P.H.RootPriority = 50
+            if Placed then Model.Parent = workspace end
+            Join("Weld", P.H, P.A)
+            Join("Weld", P.H, P.B)
+            local BX, AX = Instance.new(Kind), Instance.new(Kind)
+            AX.Part0, AX.Part1, AX.Parent = P.A, P.X, P.A
+            BX.Part0, BX.Part1, BX.Parent = P.B, P.X, P.B
+            if not Placed then Model.Parent = workspace end
+            local function Check(Want, Held)
+                Is(Names(P.X:GetConnectedParts(true)), Want, Kind .. " " .. Order)
+                Is(AX.Active, Held, "AX")
+                Is(BX.Active, not Held, "BX")
+            end
+            Check(Walk, true)
+            BX.Parent = nil
+            BX.Parent = P.B
+            Check(Walk, true)
+            AX.Parent = nil
+            Check(Cut, false)
+            AX.Parent = P.A
+            Check(Walk, true)
+            Model:Destroy()
+        end
+        Square("HAXB", "Weld", true, "H,B,A,X", "H,B,X,A")
+        for _, Kind in { "Weld", "WeldConstraint", "Motor6D", "Snap" } do
+            Square("HAXB", Kind, false, "H,B,A,X", "H,B,X,A")
+            Square("BXAH", Kind, false, "H,A,X,B", "H,A,B,X")
+        end
+    "#);
 }
 
 /// GetJoints is the part's one list of active joints: a joint goes to its end when it becomes active and leaves by the last one

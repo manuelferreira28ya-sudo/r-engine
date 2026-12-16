@@ -21,6 +21,8 @@ mod sleep;
 mod solver;
 mod fallen;
 mod stiffness;
+pub(super) mod terrain;
+mod water;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -159,6 +161,8 @@ pub(crate) struct Physics {
     written_groups: u32,
     exclusions_changed: bool,
     pending: Parts,
+    /// An incremental surface update already woke the affected chunks' neighbours.
+    local_terrain: Option<InstanceId>,
     /// Roots whose network owner changed since the last topology pass (they are in `pending` too).
     handed: Parts,
     candidates: Parts,
@@ -250,6 +254,7 @@ pub(super) fn install(engine: &Rc<Engine>) {
         names: Names { shape, world_root, part, terrain, participation, group, gravity, fixed, fluid: aero_names::Fluid::resolve(r), spring: r.class_id("SpringConstraint"), hinge: r.class_id("HingeConstraint"), torsion: r.class_id("TorsionSpringConstraint"), humanoid: r.class_id("Humanoid"),
             align_position: r.class_id("AlignPosition").zip(r.name_id("Responsiveness")), skateboard: skateboard::Names::resolve(r),
             linear_velocity: r.class_id("LinearVelocity") }, dirty: true, masks_changed: false, written_groups: 0, exclusions_changed: true,
+        local_terrain: None,
         pending: Parts::default(), handed: Parts::default(), candidates: Parts::default(), conveyors: Parts::default(), reanchored: Parts::default(), roots: Parts::default(), retiring: Vec::new(), departing: Vec::new(), reserved: Vec::new(), next: Vec::new(), pieces: body::Pieces::default(), members: Vec::new(),
         flights: humanoid::walk::flight::Flights::new(),
         placed: Vec::new(),
@@ -592,6 +597,10 @@ impl Physics {
         }
         let mut has_deferred = false;
         for (index, &member) in parts.iter().enumerate() {
+            if state.dom.at(member).class == names.terrain {
+                terrain::append(engine, state, setup, names, &self.events, &masks, p, member, index, mass.centre);
+                continue;
+            }
             let solid = query::solid_with(state, &engine.reflection, &names.shape, member);
             if assembly.len() == 1 {
                 flight_shape = FlightShape::from_part(solid.shape);
@@ -915,6 +924,7 @@ impl Physics {
             let world = engine.world().workspace;
             // Four Studio 0.747 world-roots takes kept every WorldModel piece fixed until it entered Workspace.
             if super::world_root_of(state, &engine.reflection, self.names.world_root, part) != Some(world) { continue; }
+            if obj.class == self.names.terrain && state.terrain_surface.is_empty() && joints::link_count(state, part) == 0 { continue; }
             let next = joints::assembly_parts(state, &engine.reflection, part);
             let root = next[0];
             if !self.roots.add(root) { continue; }
@@ -941,7 +951,13 @@ impl Physics {
             let id = self.retiring[i];
             let meta = &self.bodies.meta[id];
             let members = &self.bodies.parts[meta.parts.clone()];
-            self.events.woke(members);
+            if let Some(terrain) = self.local_terrain && members.contains(&terrain) {
+                for &part in members {
+                    if part != terrain { self.events.invalidate(part); }
+                }
+            } else {
+                self.events.woke(members);
+            }
             // Studio 0.747 events/removal-phase: the mover's invalid pose was published on
             // the preceding step. The incremental layout retires that lane before integration.
             if meta.invalid_rotation && state.dom.get(meta.root).is_some()
@@ -952,7 +968,7 @@ impl Physics {
                 let mut to_expand = vec![id];
                 self.expand_deferred_bodies(&engine.reflection, state, &mut to_expand);
             }
-            self.broad.wake_neighbours(&self.bodies, id);
+            self.broad.wake_edited(&self.bodies, id, self.local_terrain);
             self.sleep_changed |= if self.bodies.meta[id].resized_asleep { self.sleep.recheck(&mut self.bodies, id, &mut self.events) }
                 else { self.sleep.wake(&mut self.bodies, id, &mut self.events) };
         }
@@ -984,7 +1000,7 @@ impl Physics {
                     self.expand_deferred_bodies(&engine.reflection, state, &mut to_expand);
                 }
                 self.broad.wake.clear();
-                self.broad.wake_neighbours(&self.bodies, id);
+                self.broad.wake_edited(&self.bodies, id, self.local_terrain);
                 for &other in &self.broad.wake { self.sleep_changed |= self.sleep.wake(&mut self.bodies, other, &mut self.events); }
             }
         }
@@ -993,6 +1009,7 @@ impl Physics {
             if self.bodies.find(part).is_none_or(|id| self.bodies.inv_mass[id] == 0.0) { state.gravity.left_flight(part); }
         }
         self.pending.clear();
+        self.local_terrain = None;
         self.handed.clear();
         self.roots.clear();
         self.contacts.finish_edits();
@@ -1114,6 +1131,7 @@ impl Physics {
 
     fn prepare(&mut self, state: &mut State, setup: &gravity::Setup, frame: Frame<'_>) {
         let Frame { workspace, gravity: g, stream, fixed, schedule, air, .. } = frame;
+        let water = water::Pool::read(state, &self.names, &self.events);
         let skateboards = self.names.skateboard;
         let welded_mass = self.legacy_welded_mass;
         let b = &mut self.bodies;
@@ -1141,6 +1159,13 @@ impl Physics {
             input.steering = m.board.is_some_and(|board| board.steering());
             m.last_linear = input.linear;
             m.last_spin = input.spin;
+            if let Some(water) = &water
+                && m.world == workspace && !m.anchored && b.inv_mass[id] > 0.0
+            {
+                let dt = (schedule.count - schedule.slice) as f32 * FINE_DT;
+                water.apply(state, &b.shapes[m.shapes.clone()], &mut self.events, b.pos[id], b.inv_mass[id],
+                    b.inv_inertia[id], g, dt, &mut input);
+            }
             m.start = b.pos[id];
             m.start_rot = b.rot[id];
             let aero_body = air.and(self.aero.get(id).cloned().flatten());

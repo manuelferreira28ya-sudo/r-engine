@@ -1000,6 +1000,10 @@ pub struct State {
     pub(crate) mood: Option<Box<world::character_mood::Mood>>,
     /// The Terrain's voxels (world::terrain)
     pub terrain: world::terrain::Voxels,
+    /// Immutable CopyRegion data follows the lifetime of the returned TerrainRegion.
+    pub(crate) terrain_regions: world::terrain::regions::Regions,
+    /// What casts and physical contacts share until the next simulation step.
+    pub(crate) terrain_surface: world::terrain_surface::Surface,
     /// The spatial queries' indexes: each world's parts in a grid of its own (world::broadphase)
     pub spatial: world::broadphase::Spatial,
     /// Each LocalizationTable's entries as its contents last held them, and what each Translator reads (services/localization.rs)
@@ -1476,6 +1480,8 @@ impl Engine {
                 sounds: Default::default(),
                 mood: None,
                 terrain: Default::default(),
+                terrain_regions: Default::default(),
+                terrain_surface: Default::default(),
                 spatial: Default::default(),
                 localization: Default::default(),
                 loopback_log: None,

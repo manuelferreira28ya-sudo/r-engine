@@ -43,6 +43,7 @@ mod region;
 pub mod sound;
 pub(crate) mod sound_rules;
 pub mod terrain;
+pub(crate) mod terrain_surface;
 mod terrain_cells;
 mod terrain_colors;
 
@@ -706,7 +707,7 @@ pub fn install(engine: &Rc<Engine>) {
         }));
     }
 
-    // Terrain:CountCells(): r-engine's Terrain holds no voxels (measured on a Studio 0.747 playing client and server:
+    // Fallback for Terrain:CountCells() when the voxel store is off (Studio 0.747 playing client and server:
     // empty Terrain returns 0 and ignores extra arguments; wrong/missing self raises "Expected ':' not '.' calling
     // member function CountCells", tools/parity/probes/selection_terrain.luau).
     if let (Some(terrain_class), Some(count_cells)) = (reflection.class_id("Terrain"), name(engine, "CountCells")) {
